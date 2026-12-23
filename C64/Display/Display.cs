@@ -1217,7 +1217,7 @@ namespace C64.Display
                 if (rasterIrqEnabled)
                 {
                     mem[0xD019] = (byte)(mem[0xD019] | 0x81);
-                    cpu.InitiateIRQ(0xFFFE);
+                    cpu.SetIrqLine(true);
                 }
             }
         }
@@ -2164,7 +2164,7 @@ namespace C64.Display
                 if ((mem[0xD01A] & 0x04) != 0 && (mem[0xD019] & 0x04) == 0)
                 {
                     mem[0xD019] |= 0x84;
-                    cpu.InitiateIRQ(0xFFFE);
+                    cpu.SetIrqLine(true);
                 }
             }
 
@@ -2175,7 +2175,7 @@ namespace C64.Display
                 if ((mem[0xD01A] & 0x02) != 0 && (mem[0xD019] & 0x02) == 0)
                 {
                     mem[0xD019] |= 0x82;
-                    cpu.InitiateIRQ(0xFFFE);
+                    cpu.SetIrqLine(true);
                 }
             }
 

@@ -113,12 +113,40 @@ namespace C64.IO
         }
 
         /// <summary>Marks that drive-side uploaded loader activity has started.</summary>
-        /// <param name="dataRelease">Whether the C64 has released the DATA line.</param>
-        /// <param name="clockRelease">Whether the C64 has released the CLOCK line.</param>
-        /// <param name="atnRelease">Whether the C64 has released the ATN line.</param>
         public void BeginLowLevelActivity()
         {
             lowLevelActivityActive = true;
+        }
+
+        public bool TryMemoryCommand(List<byte> command)
+        {
+            if (command.Count < 5 || command[0] != 'M' || command[1] != '-')
+                return false;
+
+            int address = command[3] | (command[4] << 8);
+            if (address >= RamSize)
+                return false;
+
+            if (command[2] == 'W' && command.Count >= 6)
+            {
+                int count = command[5];
+                if (command.Count < 6 + count || address + count > RamSize)
+                    return false;
+
+                command.CopyTo(6, ram, address, count);
+                return true;
+            }
+
+            if (command[2] != 'E')
+                return false;
+
+            // The KERNAL trap bypassed DOS. Let an RTS resume the interrupted drive code.
+            BeginLowLevelActivity();
+            ushort returnAddress = (ushort)(cpu.registers.PC - 1);
+            ram[0x100 + cpu.registers.S--] = (byte)(returnAddress >> 8);
+            ram[0x100 + cpu.registers.S--] = (byte)returnAddress;
+            cpu.registers.PC = (ulong)address;
+            return true;
         }
 
         public bool DeviceDataRelease => via1.DataOutputRelease && !via1.AtnAcknowledgeDrivesLow(hostAtnRelease);
@@ -142,7 +170,7 @@ namespace C64.IO
 
                 via1.Step(elapsed);
                 via2.Step(elapsed);
-                disk.Step(elapsed, via2);
+                disk.Step(elapsed, via2, cpu);
                 cpu.SetIrqLine(via1.IrqAsserted || via2.IrqAsserted);
                 cycleDebt -= elapsed;
             }
@@ -198,21 +226,20 @@ namespace C64.IO
             return a >= RomBase;
         }
 
-        /// <summary>Handles the uploaded fast-loader's buffer-4 read job directly after low-level drive activity starts.</summary>
-        /// <param name="addr">The zero-page address being written.</param>
-        /// <param name="value">The job byte value.</param>
         private void TryAccelerateDriveJob(ushort addr, byte value)
         {
-            if (!lowLevelActivityActive || addr != 0x0004 || value != 0x80)
+            // Only uploaded code gets accelerated reads. DOS writes $80 to these
+            // same addresses during its power-on RAM test.
+            if (!lowLevelActivityActive || addr > 4 || value != 0x80 || cpu.registers.PC >= RamSize)
                 return;
 
-            byte track = ram[0x0E];
-            byte sector = ram[0x0F];
+            byte track = ram[0x06 + 2 * addr];
+            byte sector = ram[0x07 + 2 * addr];
             if (!disk.TryReadSector(track, sector, out byte[] sectorBytes))
                 return;
 
-            Array.Copy(sectorBytes, 0, ram, 0x0700, sectorBytes.Length);
-            ram[0x0004] = 0x01;
+            Array.Copy(sectorBytes, 0, ram, 0x0300 + 256 * addr, sectorBytes.Length);
+            ram[addr] = 0x01;
         }
 
         /// <summary>Determines whether an address selects a mirrored 6522 VIA register block.</summary>
@@ -325,7 +352,6 @@ namespace C64.IO
         {
             private const int MinHalfTrack = 2;
             private const int MaxHalfTrack = 70;
-            private const int CyclesPerGcrByte = 32;
 
             private static readonly byte[] Gcr =
             [
@@ -384,12 +410,9 @@ namespace C64.IO
 
             /// <summary>Updates motor and stepper state from VIA2 port B control outputs.</summary>
             /// <param name="portB">The VIA2 port B output latch.</param>
-            /// <param name="ddrB">The VIA2 port B data-direction register.</param>
             public void UpdateControl(byte portB)
             {
-                bool newMotorOn = (portB & 0x04) == 0;
-                if (newMotorOn != motorOn)
-                    motorOn = newMotorOn;
+                motorOn = (portB & 0x04) != 0;
                 int phase = portB & 0x03;
                 if (stepperPhase < 0)
                 {
@@ -410,7 +433,7 @@ namespace C64.IO
             /// <summary>Advances disk rotation and signals VIA2 when a new GCR byte is available.</summary>
             /// <param name="cycles">The number of elapsed drive CPU cycles.</param>
             /// <param name="via">The disk VIA receiving byte-ready control edges.</param>
-            public void Step(int cycles, Via6522 via)
+            public void Step(int cycles, Via6522 via, CPU_6510 cpu)
             {
                 if (!motorOn || trackBytes.Length == 0)
                 {
@@ -418,16 +441,21 @@ namespace C64.IO
                     return;
                 }
 
+                // VIA2 PB5/PB6 select 32, 30, 28 or 26 drive cycles per GCR byte.
+                int cyclesPerByte = 32 - 2 * ((via.PortBOutput >> 5) & 3);
                 cycleRemainder += cycles;
-                while (cycleRemainder >= CyclesPerGcrByte)
+                while (cycleRemainder >= cyclesPerByte)
                 {
-                    cycleRemainder -= CyclesPerGcrByte;
+                    cycleRemainder -= cyclesPerByte;
                     currentByte = trackBytes[byteIndex++];
                     if (byteIndex >= trackBytes.Length)
                         byteIndex = 0;
 
                     byteReadyHigh = !byteReadyHigh;
                     via.SetControlInputs(ca1High: byteReadyHigh, cb1High: IsSyncHigh(), ca2High: true, cb2High: true);
+                    // BYTE READY also drives the 6502 SO pin. Loaders poll it with CLV/BVC.
+                    if (via.ByteReadyEnabled && IsSyncHigh())
+                        cpu.registers.Flags.V = true;
                 }
             }
 
@@ -453,7 +481,13 @@ namespace C64.IO
             public bool TryReadSector(int track, int sector, out byte[] sectorBytes)
             {
                 sectorBytes = [];
-                return image is not null && image.TryReadSector(track, sector, out sectorBytes);
+                if (image is null || !image.TryReadSector(track, sector, out sectorBytes))
+                    return false;
+
+                // A loader can start stepping the head directly after a DOS read.
+                halfTrack = track * 2;
+                EnsureTrackLoaded();
+                return true;
             }
 
             /// <summary>Determines whether the disk sync input should read high.</summary>
@@ -613,6 +647,8 @@ namespace C64.IO
             }
 
             public byte PortBOutput => portB;
+
+            public bool ByteReadyEnabled => (pcr & 0x0E) == 0x0E;
 
             public byte DataDirectionB => ddrB;
 

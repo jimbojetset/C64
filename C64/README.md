@@ -95,8 +95,20 @@ NuGet packages restored by the project files:
 ## Building
 
 ```bash
-dotnet build C64.sln
+dotnet build C64/C64.csproj
 ```
+
+### Windows x64
+
+Create a self-contained Windows build from Windows, macOS, or Linux:
+
+```bash
+dotnet publish C64/C64.csproj -p:PublishProfile=Windows-x64
+```
+
+The complete application is written to `C64/publish/windows-x64`. Copy that whole
+directory to a 64-bit Windows machine and run `C64.exe`; the target machine does
+not need the .NET runtime or a separate SDL2 installation.
 
 ## Running C64 Emulator
 

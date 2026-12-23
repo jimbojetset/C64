@@ -1950,7 +1950,7 @@ namespace C64.CPU
         private void DECA()
         {
             ulong addr = Absolute();
-            byte value1 = ReadByteFromMemory(addr);
+            byte value1 = ReadForModifyWrite(addr);
             byte value2 = (byte)((value1 + (~0x01)) + 1);
             WriteByteToMemory(addr, value2);
             Set_FlagsNZ(value2);
@@ -2016,7 +2016,7 @@ namespace C64.CPU
         private void INCA()
         {
             ulong addr = Absolute();
-            byte value1 = ReadByteFromMemory(addr);
+            byte value1 = ReadForModifyWrite(addr);
             value1++;
             WriteByteToMemory(addr, value1);
             Set_FlagsNZ(value1);
@@ -2721,7 +2721,7 @@ namespace C64.CPU
         private void ASLA()
         {
             ulong addr = Absolute();
-            byte value = ReadByteFromMemory(addr);
+            byte value = ReadForModifyWrite(addr);
             registers.Flags.N = ((value & (1 << 6)) != 0);
             registers.Flags.C = ((value & (1 << 7)) != 0);
             byte value2 = (byte)(value << 1);
@@ -2789,7 +2789,7 @@ namespace C64.CPU
         private void LSRA()
         {
             ulong addr = Absolute();
-            byte value = ReadByteFromMemory(addr);
+            byte value = ReadForModifyWrite(addr);
             registers.Flags.N = false;
             registers.Flags.C = ((value & (1 << 0)) != 0);
             byte value2 = (byte)(value >> 1);
@@ -2859,7 +2859,7 @@ namespace C64.CPU
         private void ROLA()
         {
             ulong addr = Absolute();
-            byte value = ReadByteFromMemory(addr);
+            byte value = ReadForModifyWrite(addr);
             int carry = registers.Flags.C == true ? 1 : 0;
             byte value2 = (byte)((value << 1) + carry);
             registers.Flags.C = ((value & (1 << 7)) != 0);
@@ -2928,7 +2928,7 @@ namespace C64.CPU
         private void RORA()
         {
             ulong addr = Absolute();
-            byte value = ReadByteFromMemory(addr);
+            byte value = ReadForModifyWrite(addr);
             byte value2 = (byte)(value >> 1);
             if (registers.Flags.C)
                 value2 += 0x80;
@@ -3169,6 +3169,15 @@ namespace C64.CPU
         private byte ReadByteFromMemory(ulong addr)
         {
             return bus.ReadByte(addr & 0xFFFF);
+        }
+
+        private byte ReadForModifyWrite(ulong addr)
+        {
+            // NMOS 6502 writes the original byte before the result. On $D019
+            // this first write acknowledges the VIC interrupt (e.g. ASL $D019).
+            byte value = ReadByteFromMemory(addr);
+            WriteByteToMemory(addr, value);
+            return value;
         }
 
         /// <summary>Writes one byte to the CPU bus after wrapping the address to 16 bits.</summary>

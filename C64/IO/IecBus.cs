@@ -62,15 +62,12 @@ namespace C64.IO
             bool outClock = (dd02 & 0x10) != 0;
             bool outAtn = (dd02 & 0x08) != 0;
 
-            hostDataRelease = !outData || (dd00 & 0x20) == 0;
-            hostClockRelease = !outClock || (dd00 & 0x10) == 0;
-            hostAtnRelease = !outAtn || (dd00 & 0x08) == 0;
+            // An input floats high at the CIA, driving the inverted IEC line low.
+            // Fast loaders send bits by changing DDRA while leaving PRA alone.
+            hostDataRelease = outData && (dd00 & 0x20) == 0;
+            hostClockRelease = outClock && (dd00 & 0x10) == 0;
+            hostAtnRelease = outAtn && (dd00 & 0x08) == 0;
             fullDrive?.UpdateHostLines(hostDataRelease, hostClockRelease, hostAtnRelease);
-            if (fullDrive is not null &&
-                (oldDataRelease != hostDataRelease || oldClockRelease != hostClockRelease || oldAtnRelease != hostAtnRelease))
-            {
-                fullDrive.Step(16);
-            }
 
             if (!lowLevelActivityReported &&
                 currentListener != 8 &&
@@ -274,8 +271,7 @@ namespace C64.IO
         {
             if (currentOutputChannel == 15 && commandBytes.Count > 0)
             {
-                string command = DecodePetscii(commandBytes);
-                ExecuteDriveCommand(command);
+                ExecuteCommandBytes();
                 commandBytes.Clear();
             }
         }
@@ -288,12 +284,9 @@ namespace C64.IO
             bool deviceClockRelease = fullDrive?.DeviceClockRelease ?? devClockRelease;
             bool dataHigh = hostDataRelease && deviceDataRelease;
             bool clockHigh = hostClockRelease && deviceClockRelease;
-            bool atnHigh = hostAtnRelease;
 
+            // PA3-5 are on the CIA side of the inverters. Only PA6/7 sense the bus.
             byte ext = baseExternal;
-            ext = dataHigh ? (byte)(ext | 0x20) : (byte)(ext & ~0x20);
-            ext = clockHigh ? (byte)(ext | 0x10) : (byte)(ext & ~0x10);
-            ext = atnHigh ? (byte)(ext | 0x08) : (byte)(ext & ~0x08);
             ext = dataHigh ? (byte)(ext | 0x80) : (byte)(ext & ~0x80);
             ext = clockHigh ? (byte)(ext | 0x40) : (byte)(ext & ~0x40);
 
@@ -367,11 +360,10 @@ namespace C64.IO
         {
             if (currentListener == 8 && commandBytes.Count > 0)
             {
-                string text = DecodePetscii(commandBytes);
                 if (listenSecondary == 15)
-                    ExecuteDriveCommand(text);
+                    ExecuteCommandBytes();
                 else
-                    pendingFilename = text;
+                    pendingFilename = DecodePetscii(commandBytes);
             }
             currentListener = null;
             listenSecondary = null;
@@ -464,6 +456,15 @@ namespace C64.IO
         {
             statusQueue = new Queue<byte>(Encoding.ASCII.GetBytes(driveStatus + "\r"));
             driveStatus = "00, OK,00,00";
+        }
+
+        private void ExecuteCommandBytes()
+        {
+            // M-W and M-E contain binary addresses and code, including zero bytes.
+            if (fullDrive is not null && fullDrive.TryMemoryCommand(commandBytes))
+                SetDriveOk();
+            else
+                ExecuteDriveCommand(DecodePetscii(commandBytes));
         }
 
         /// <summary>

@@ -127,6 +127,7 @@ namespace C64
         private byte cia1Ddrb = 0x00;
         private ushort cia1TimerALatch = 0xFFFF;
         private ushort cia1TimerACounter = 0xFFFF;
+        private bool cia1TimerAJustStarted;
         private ushort cia1TimerBLatch = 0xFFFF;
         private ushort cia1TimerBCounter = 0xFFFF;
         private byte cia1Cra;
@@ -164,6 +165,7 @@ namespace C64
         private byte cia2Ddra = 0x3F;
         private ushort cia2TimerALatch = 0xFFFF;
         private ushort cia2TimerACounter = 0xFFFF;
+        private bool cia2TimerAJustStarted;
         private ushort cia2TimerBLatch = 0xFFFF;
         private ushort cia2TimerBCounter = 0xFFFF;
         private byte cia2Cra;
@@ -303,6 +305,7 @@ namespace C64
             {
                 cia1TimerALatch = 0xFFFF;
                 cia1TimerACounter = 0xFFFF;
+                cia1TimerAJustStarted = false;
                 cia1TimerBLatch = 0xFFFF;
                 cia1TimerBCounter = 0xFFFF;
                 cia1Cra = 0x00;
@@ -367,6 +370,7 @@ namespace C64
             {
                 cia2TimerALatch = 0xFFFF;
                 cia2TimerACounter = 0xFFFF;
+                cia2TimerAJustStarted = false;
                 cia2TimerBLatch = 0xFFFF;
                 cia2TimerBCounter = 0xFFFF;
                 cia2Cra = 0x00;
@@ -428,6 +432,7 @@ namespace C64
             m[0xD01D] = 0x00;
             m[0xD019] = 0x00;
             m[0xD01A] = 0x00;
+            cpu.SetIrqLine(false);
             m[0xD01E] = 0x00;
             m[0xD01F] = 0x00;
 
@@ -480,11 +485,17 @@ namespace C64
                         return true;
                     }
                 case 0xD019:
+                case 0xD01A:
                     {
-                        byte cur = cpu.memory.Memory[0xD019];
-                        byte next = (byte)(cur & ~value);
-                        if ((next & 0x0F) == 0) next &= 0x7F;
-                        cpu.memory.Memory[0xD019] = next;
+                        // Acknowledging a raster IRQ during SEI must cancel it before CLI.
+                        byte[] mem = cpu.memory.Memory;
+                        if (addr == 0xD019)
+                            mem[0xD019] &= (byte)~value;
+                        else
+                            mem[0xD01A] = value;
+                        bool pending = (mem[0xD019] & mem[0xD01A] & 0x0F) != 0;
+                        mem[0xD019] = (byte)((mem[0xD019] & 0x0F) | (pending ? 0x80 : 0));
+                        cpu.SetIrqLine(pending);
                         return true;
                     }
                 case 0xDC0D:
@@ -548,6 +559,7 @@ namespace C64
                                 cpu.memory.Memory[0xDC05] = (byte)(cia1TimerACounter >> 8);
                             }
 
+                            cia1TimerAJustStarted = (value & 1) != 0 && ((cia1Cra & 1) == 0 || (value & 0x10) != 0);
                             cia1Cra = NormalizeCiaControlWrite(value);
                             cpu.memory.Memory[0xDC0E] = cia1Cra;
                         }
@@ -759,6 +771,7 @@ namespace C64
                             cpu.memory.Memory[0xDD04] = (byte)(cia2TimerACounter & 0xFF);
                             cpu.memory.Memory[0xDD05] = (byte)(cia2TimerACounter >> 8);
                         }
+                        cia2TimerAJustStarted = (value & 1) != 0 && ((cia2Cra & 1) == 0 || (value & 0x10) != 0);
                         cia2Cra = NormalizeCiaControlWrite(value);
                         cpu.memory.Memory[0xDD0E] = cia2Cra;
                     }
@@ -1515,7 +1528,9 @@ namespace C64
                 }
                 cia1Pa6PrescalerPrevState = pa6Current;
 
-                uint ticksA = (cia1Cra & 0x20) == 0 ? cycles : cntPulses;
+                // The control write lands on the last cycle of the instruction.
+                uint ticksA = (cia1Cra & 0x20) != 0 ? cntPulses : cia1TimerAJustStarted ? 0 : cycles;
+                cia1TimerAJustStarted = false;
                 int underA = CountUnderflows(
                     ref cia1TimerACounter,
                     cia1TimerALatch,
@@ -1598,10 +1613,12 @@ namespace C64
                 bool cntHighObserved = cia2CntInHigh || cia2CntHighSeen;
                 cia2CntHighSeen = false;
 
+                uint ticksA = (cia2Cra & 0x20) != 0 ? cntPulses : cia2TimerAJustStarted ? 0 : cycles;
+                cia2TimerAJustStarted = false;
                 int underA = CountUnderflows(
                     ref cia2TimerACounter,
                     cia2TimerALatch,
-                    (cia2Cra & 0x20) == 0 ? cycles : cntPulses,
+                    ticksA,
                     (cia2Cra & 0x08) != 0,
                     ref cia2Cra);
 
@@ -1710,10 +1727,8 @@ namespace C64
             else
                 cpu.memory.Memory[0x0001] &= 0xEF;
 
-            byte iecExternal = iecBus.BuildExternalCia2PortA(0xFF);
-            bool iecDataHigh = (iecExternal & 0x80) != 0;
-            bool iecClockHigh = (iecExternal & 0x40) != 0;
-            SetCia2SerialPins(iecDataHigh, iecClockHigh);
+            // IEC DATA and CLK feed CIA2 PA7/PA6. SP and CNT are separate user
+            // port pins, so disk traffic must leave the serial register at $DD0C alone.
             iecBus.StepDriveCycles((int)elapsed);
 
             StepCia1Timers(elapsed);
