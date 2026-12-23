@@ -26,12 +26,6 @@ namespace C64.IO
         /// <param name="raw">The raw bytes to decode.</param>
         public void AttachTap(byte[] raw)
         {
-            pulseCycles.Clear();
-            pulseIndex = 0;
-            pulseRemaining = 0;
-            motorSpinupRemaining = 0;
-            ReadHigh = true;
-
             if (raw.Length < 20)
                 throw new InvalidDataException("TAP file too short.");
 
@@ -39,6 +33,7 @@ namespace C64.IO
             if (!magic.StartsWith("C64-TAPE-RAW", StringComparison.Ordinal))
                 throw new InvalidDataException("Unsupported TAP format.");
 
+            Eject();
             byte version = raw[12];
             int dataSize = raw[16] | (raw[17] << 8) | (raw[18] << 16) | (raw[19] << 24);
             int end = Math.Min(20 + dataSize, raw.Length);

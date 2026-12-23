@@ -16,7 +16,12 @@ namespace C64.IO
         /// <param name="path">The path of the file to use.</param>
         public void AttachD64(string path)
         {
-            image = D64Image.Load(path);
+            AttachD64(D64Image.Load(path));
+        }
+
+        public void AttachD64(D64Image disk)
+        {
+            image = disk;
             lastLoadedName = null;
         }
 

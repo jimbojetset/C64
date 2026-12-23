@@ -125,20 +125,36 @@ namespace C64.IO
             fullDrive?.UpdateHostLines(hostDataRelease, hostClockRelease, hostAtnRelease);
         }
 
-        /// <summary>Notifies the optional full 1541 drive path that a D64 image was attached.</summary>
-        /// <param name="path">The path of the attached D64 image.</param>
         public void AttachD64(string path)
         {
             ResetDrive();
-            fullDrive?.AttachD64(path);
+            ChangeDisk(path);
+        }
+
+        public void ChangeDisk(string? path)
+        {
+            // A fastloader may still be running in 1541 RAM while it waits
+            // for the next side. Change the track stream without resetting it.
+            if (path is null)
+            {
+                drive.Eject();
+                fullDrive?.Eject();
+            }
+            else
+            {
+                D64Image image = D64Image.Load(path);
+                drive.AttachD64(image);
+                fullDrive?.AttachD64(image);
+            }
+            pendingFilename = null;
+            talkQueue.Clear();
         }
 
         /// <summary>Ejects attached disk media and resets drive-side IEC state.</summary>
         public void EjectD64()
         {
-            drive.Eject();
             ResetDrive();
-            fullDrive?.Eject();
+            ChangeDisk(null);
         }
 
         /// <summary>Sets whether a loose host program is available to the drive path.</summary>

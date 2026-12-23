@@ -10,16 +10,19 @@ namespace C64.Display
     internal static class NativeLoadFileDialog
     {
         /// <summary>Shows the native file picker and returns the selected loadable file path.</summary>
-        public static string? Prompt()
+        public static string? Prompt() => Prompt(insertMedia: false);
+
+        public static string? Prompt(bool insertMedia)
         {
+            string title = insertMedia ? "Insert C64 disk, tape or PRG without resetting" : "Choose C64 file to load";
             string? path = null;
 
             if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
-                path = PromptMac();
+                path = PromptMac(title);
             else if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                path = PromptWindows();
+                path = PromptWindows(title, insertMedia);
             else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-                path = PromptLinux();
+                path = PromptLinux(title, insertMedia);
 
             if (string.IsNullOrWhiteSpace(path))
                 return null;
@@ -37,7 +40,7 @@ namespace C64.Display
             return path;
         }
 
-        private static string? PromptMac()
+        private static string? PromptMac(string title)
         {
             var psi = new ProcessStartInfo("osascript")
             {
@@ -46,20 +49,21 @@ namespace C64.Display
             };
 
             psi.ArgumentList.Add("-e");
-            psi.ArgumentList.Add("set c64File to choose file with prompt \"Choose C64 file to load\"");
+            psi.ArgumentList.Add($"set c64File to choose file with prompt \"{title}\"");
             psi.ArgumentList.Add("-e");
             psi.ArgumentList.Add("POSIX path of c64File");
 
             return RunPickerProcess(psi);
         }
 
-        private static string? PromptWindows()
+        private static string? PromptWindows(string title, bool insertMedia)
         {
+            string filter = insertMedia ? "C64 media|*.d64;*.tap;*.t64;*.prg" : LoadableFileTypes.WindowsDialogFilter;
             string command =
                 "Add-Type -AssemblyName System.Windows.Forms; " +
                 "$dialog = New-Object System.Windows.Forms.OpenFileDialog; " +
-                "$dialog.Title = 'Choose C64 file to load'; " +
-                "$dialog.Filter = '" + LoadableFileTypes.WindowsDialogFilter + "'; " +
+                $"$dialog.Title = '{title}'; " +
+                "$dialog.Filter = '" + filter + "'; " +
                 "if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::WriteLine($dialog.FileName) }";
 
             var psi = new ProcessStartInfo("powershell")
@@ -76,13 +80,14 @@ namespace C64.Display
             return RunPickerProcess(psi);
         }
 
-        private static string? PromptLinux()
+        private static string? PromptLinux(string title, bool insertMedia)
         {
-            string? path = PromptZenity();
-            return string.IsNullOrWhiteSpace(path) ? PromptKDialog() : path;
+            string patterns = insertMedia ? "*.d64 *.tap *.t64 *.prg" : LoadableFileTypes.LinuxPatternList;
+            string? path = PromptZenity(title, patterns);
+            return string.IsNullOrWhiteSpace(path) ? PromptKDialog(patterns) : path;
         }
 
-        private static string? PromptZenity()
+        private static string? PromptZenity(string title, string patterns)
         {
             var psi = new ProcessStartInfo("zenity")
             {
@@ -91,14 +96,14 @@ namespace C64.Display
             };
 
             psi.ArgumentList.Add("--file-selection");
-            psi.ArgumentList.Add("--title=Choose C64 file to load");
-            psi.ArgumentList.Add("--file-filter=C64 files | " + LoadableFileTypes.LinuxPatternList);
+            psi.ArgumentList.Add("--title=" + title);
+            psi.ArgumentList.Add("--file-filter=C64 files | " + patterns);
             psi.ArgumentList.Add("--file-filter=All files | *");
 
             return RunPickerProcess(psi);
         }
 
-        private static string? PromptKDialog()
+        private static string? PromptKDialog(string patterns)
         {
             var psi = new ProcessStartInfo("kdialog")
             {
@@ -108,7 +113,7 @@ namespace C64.Display
 
             psi.ArgumentList.Add("--getopenfilename");
             psi.ArgumentList.Add(".");
-            psi.ArgumentList.Add("C64 files (" + LoadableFileTypes.LinuxPatternList + ")");
+            psi.ArgumentList.Add("C64 files (" + patterns + ")");
 
             return RunPickerProcess(psi);
         }

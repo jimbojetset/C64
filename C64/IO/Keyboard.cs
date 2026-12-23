@@ -57,6 +57,8 @@ namespace C64.IO
 
         public Action? OnNativeLoad { get; set; }
 
+        public Action? OnInsertMedia { get; set; }
+
         public Action? OnSave { get; set; }
 
         public Action? OnRestoreNmi { get; set; }
@@ -392,6 +394,12 @@ namespace C64.IO
             if (sym == SDL_Keycode.SDLK_s && ctrl && shift && !alt)
             {
                 OnViewportScreenshot?.Invoke();
+                return false;
+            }
+
+            if (sym == SDL_Keycode.SDLK_l && ctrl && shift && !alt)
+            {
+                OnInsertMedia?.Invoke();
                 return false;
             }
 

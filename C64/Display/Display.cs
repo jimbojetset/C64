@@ -77,10 +77,8 @@ namespace C64.Display
         private readonly bool[] spriteDisplayXExpand = new bool[8];
         private readonly bool[] spriteDisplayMulticolor = new bool[8];
         private readonly bool[] spriteDisplayPriority = new bool[8];
-        private readonly bool[] spriteDisplayYExpandPhase = new bool[8];
-        private readonly bool[] spriteDisplayCrunchApplied = new bool[8];
-        private readonly bool[] spriteDisplayCrunched = new bool[8];
-        private readonly int[] spriteDisplayCrunchLinesRemaining = new int[8];
+        private byte spriteRepeatMask;
+        private byte spriteCrunchMask;
         private int spriteDisplayStateLine = -1;
         private bool horizontalBorderOpenedThisFrame;
         private bool verticalBorderOpenedThisFrame;
@@ -164,6 +162,25 @@ namespace C64.Display
 
         public int CurrentRasterLine => currentRasterLine;
 
+        // I/O callbacks run at instruction start. An absolute read samples the
+        // bus on its fourth cycle, and BA can stall any of the four reads.
+        internal int CyclesToRegisterRead()
+        {
+            int cycle = rasterCycleInLine;
+            int readCycle = cycle + 3;
+            while (cycle <= readCycle && cycle < CyclesPerRasterLine)
+            {
+                if (busStealMask[cycle])
+                    readCycle++;
+                cycle++;
+            }
+            return readCycle - rasterCycleInLine;
+        }
+
+        internal int RasterLineAtRead => rasterCycleInLine + CyclesToRegisterRead() >= CyclesPerRasterLine
+            ? (currentRasterLine + 1) % PalRasterLines
+            : currentRasterLine;
+
         public bool IsResetting => isResetting;
 
         public bool PausedOverlayVisible
@@ -214,9 +231,14 @@ namespace C64.Display
                 }
             }
 
-            if (IsSpriteRasterRegister(vicAddress))
+            if (vicAddress == 0xD017 && writeCycle <= 14)
             {
-                MarkActiveSpritesCrunched(vicAddress, cycle, oldValue, newValue);
+                // Clearing Y expansion releases a repeated row. A write on PAL
+                // cycle 15 crunches it. Allow one cycle of instruction timing error.
+                int released = spriteRepeatMask & oldValue & ~newValue;
+                if (writeCycle >= 13)
+                    spriteCrunchMask |= (byte)released;
+                spriteRepeatMask &= (byte)~released;
             }
 
             if (vicAddress == 0xD011 && ((oldValue ^ newValue) & 0x08) != 0)
@@ -254,10 +276,8 @@ namespace C64.Display
             Array.Clear(spriteDisplayXExpand, 0, spriteDisplayXExpand.Length);
             Array.Clear(spriteDisplayMulticolor, 0, spriteDisplayMulticolor.Length);
             Array.Clear(spriteDisplayPriority, 0, spriteDisplayPriority.Length);
-            Array.Clear(spriteDisplayYExpandPhase, 0, spriteDisplayYExpandPhase.Length);
-            Array.Clear(spriteDisplayCrunchApplied, 0, spriteDisplayCrunchApplied.Length);
-            Array.Clear(spriteDisplayCrunched, 0, spriteDisplayCrunched.Length);
-            Array.Clear(spriteDisplayCrunchLinesRemaining, 0, spriteDisplayCrunchLinesRemaining.Length);
+            spriteRepeatMask = 0;
+            spriteCrunchMask = 0;
             ClearRasterWriteEvents();
             ClearFramebuffers();
 
@@ -1063,12 +1083,16 @@ namespace C64.Display
                 if (rasterCycleInLine == 0)
                 {
                     ClearRasterWriteEventsForLine(currentRasterLine);
-                    RaiseRasterIrqForLine(currentRasterLine, mem);
                     UpdateSpriteDisplayStateForLine(currentRasterLine, mem);
                     if (currentRasterLine == 0x30)
                         badLinesEnabled = (mem[0xD011] & 0x10) != 0;
                     BuildLineBusStealMask(currentRasterLine, mem, busStealMask);
                 }
+
+                // The 6510 polls IRQ before the final cycle of an instruction.
+                // A raster match on that last cycle must wait one more instruction.
+                if (rasterCycleInLine <= 1 && rasterCycleInLine + cycles > 1)
+                    RaiseRasterIrqForLine(currentRasterLine, mem);
 
                 int toBoundary = CyclesPerRasterLine - rasterCycleInLine;
                 int step = (int)Math.Min(cycles, (uint)toBoundary);
@@ -1145,8 +1169,8 @@ namespace C64.Display
             {
                 bool starts = (mem[0xD015] & (1 << s)) != 0 && mem[0xD001 + 2 * s] == (line & 0xFF);
                 // A multiplexer can set the next Y while this sprite is still being fetched.
-                bool repeatRow = (mem[0xD017] & (1 << s)) != 0 && !spriteDisplayYExpandPhase[s];
-                bool continues = spriteDisplayActive[s] && (spriteDisplayMcBase[s] < 60 || repeatRow);
+                bool repeatRow = (spriteRepeatMask & (1 << s)) != 0;
+                bool continues = spriteDisplayActive[s] && (spriteDisplayMcBase[s] != 60 || repeatRow);
                 if (!starts && !spriteDisplayActive[s])
                     continue;
                 int first = 54 + 2 * s;
@@ -1253,23 +1277,6 @@ namespace C64.Display
             }
 
             return fallback;
-        }
-
-        /// <summary>Identifies VIC registers whose mid-line writes can alter sprite rendering.</summary>
-        /// <param name="address">The emulated address to access.</param>
-        private static bool IsSpriteRasterRegister(ushort address)
-        {
-            return address switch
-            {
-                >= 0xD000 and <= 0xD010 => true,
-                0xD015 => true,
-                0xD017 => true,
-                0xD01B => true,
-                0xD01C => true,
-                0xD01D => true,
-                >= 0xD025 and <= 0xD02E => true,
-                _ => false
-            };
         }
 
         /// <summary>Sets the VIC raster interrupt latch when the current line matches $D011/$D012.</summary>
@@ -1921,10 +1928,8 @@ namespace C64.Display
                 Array.Clear(spriteDisplayXExpand, 0, spriteDisplayXExpand.Length);
                 Array.Clear(spriteDisplayMulticolor, 0, spriteDisplayMulticolor.Length);
                 Array.Clear(spriteDisplayPriority, 0, spriteDisplayPriority.Length);
-                Array.Clear(spriteDisplayYExpandPhase, 0, spriteDisplayYExpandPhase.Length);
-                Array.Clear(spriteDisplayCrunchApplied, 0, spriteDisplayCrunchApplied.Length);
-                Array.Clear(spriteDisplayCrunched, 0, spriteDisplayCrunched.Length);
-                Array.Clear(spriteDisplayCrunchLinesRemaining, 0, spriteDisplayCrunchLinesRemaining.Length);
+                spriteRepeatMask = 0;
+                spriteCrunchMask = 0;
             }
             else
             {
@@ -1934,44 +1939,26 @@ namespace C64.Display
                     if (!spriteDisplayActive[s])
                         continue;
 
-                    if (spriteDisplayCrunched[s])
-                    {
-                        if (spriteDisplayCrunchLinesRemaining[s] <= 0)
-                        {
-                            spriteDisplayActive[s] = false;
-                            spriteDisplayCrunchApplied[s] = false;
-                            spriteDisplayCrunched[s] = false;
-                            continue;
-                        }
+                    int mask = 1 << s;
+                    if ((spriteRepeatMask & mask) != 0)
+                        continue;
 
-                        spriteDisplayMcBase[s] = (spriteDisplayMcBase[s] + 3) % 63;
-                        spriteDisplayCrunchLinesRemaining[s]--;
-                    }
-                    else if (spriteDisplayCrunchApplied[s])
-                    {
-                        spriteDisplayCrunchApplied[s] = false;
-                    }
-                    else
-                    {
-                        int mask = 1 << s;
-                        bool yExpanded = (spriteYExpand & mask) != 0;
-                        if (!yExpanded || spriteDisplayYExpandPhase[s])
-                            spriteDisplayMcBase[s] = (spriteDisplayMcBase[s] + 3) & 0x3F;
+                    int mcBase = spriteDisplayMcBase[s];
+                    int mc = (mcBase + 3) & 0x3F;
+                    // On a crunch the VIC combines alternating bits of MC and
+                    // MCBASE. DMA still ends only when the six-bit counter hits 63.
+                    if ((spriteCrunchMask & mask) != 0)
+                        mc = ((mc | mcBase) & 0x15) | ((mc & mcBase) & 0x2A);
 
-                        if (yExpanded)
-                            spriteDisplayYExpandPhase[s] = !spriteDisplayYExpandPhase[s];
-                        else
-                            spriteDisplayYExpandPhase[s] = false;
-                    }
-
-                    if (spriteDisplayMcBase[s] == 63)
-                    {
+                    spriteDisplayMcBase[s] = mc;
+                    if (mc == 63)
                         spriteDisplayActive[s] = false;
-                        spriteDisplayCrunchApplied[s] = false;
-                        spriteDisplayCrunched[s] = false;
-                        spriteDisplayCrunchLinesRemaining[s] = 0;
-                    }
                 }
+
+                // Late in the line Y expansion toggles the advance flip-flop
+                // for the next row, after the current row has been counted.
+                spriteRepeatMask = (byte)(spriteYExpand & ~spriteRepeatMask);
+                spriteCrunchMask = 0;
             }
 
             StartSpritesForLine(line, mem);
@@ -2013,40 +2000,7 @@ namespace C64.Display
                 spriteDisplayXExpand[s] = (spriteXExpand & mask) != 0;
                 spriteDisplayMulticolor[s] = (spriteMulticolor & mask) != 0;
                 spriteDisplayPriority[s] = (spritePriority & mask) != 0;
-                spriteDisplayYExpandPhase[s] = false;
-                spriteDisplayCrunchApplied[s] = false;
-                spriteDisplayCrunched[s] = false;
-                spriteDisplayCrunchLinesRemaining[s] = 0;
-            }
-        }
-
-        /// <summary>Extends active sprite display when raster code touches sprite control bits mid-display.</summary>
-        /// <param name="address">The VIC register address that changed.</param>
-        /// <param name="cycle">The raster cycle where the write occurred.</param>
-        /// <param name="oldValue">The register value before the write.</param>
-        /// <param name="newValue">The register value after the write.</param>
-        private void MarkActiveSpritesCrunched(ushort address, int cycle, byte oldValue, byte newValue)
-        {
-            if (address != 0xD015 && address != 0xD017)
-                return;
-
-            if (cycle < 10 || cycle > 20)
-                return;
-
-            for (int s = 0; s < 8; s++)
-            {
-                byte mask = (byte)(1 << s);
-
-                if (((oldValue ^ newValue) & mask) == 0 || !spriteDisplayActive[s])
-                    continue;
-
-                int mcBase = spriteDisplayMcBase[s] & 0x3F;
-                int mc = (mcBase + 3) & 0x3F;
-                spriteDisplayMcBase[s] = ((mc | mcBase) & 0x15) | ((mc & mcBase) & 0x2A);
-                spriteDisplayYExpandPhase[s] = false;
-                spriteDisplayCrunchApplied[s] = true;
-                spriteDisplayCrunched[s] = true;
-                spriteDisplayCrunchLinesRemaining[s] = Math.Max(spriteDisplayCrunchLinesRemaining[s], 62 - Math.Min(mcBase / 3, 20));
+                spriteRepeatMask = (byte)((spriteRepeatMask & ~mask) | (mem[0xD017] & mask));
             }
         }
 
@@ -2075,9 +2029,9 @@ namespace C64.Display
                 int dataAddr = bank + spritePtrs[s] * 64;
                 int mc1 = C64Palette[spriteDisplayMc1Color[s] & 0x0F];
                 int mc2 = C64Palette[spriteDisplayMc2Color[s] & 0x0F];
-                int rowByte0 = spriteDisplayCrunched[s] ? mcBase % 63 : mcBase;
-                int rowByte1 = spriteDisplayCrunched[s] ? (rowByte0 + 1) % 63 : ((mcBase + 1) & 0x3F);
-                int rowByte2 = spriteDisplayCrunched[s] ? (rowByte0 + 2) % 63 : ((mcBase + 2) & 0x3F);
+                int rowByte0 = mcBase;
+                int rowByte1 = (mcBase + 1) & 0x3F;
+                int rowByte2 = (mcBase + 2) & 0x3F;
                 int rowBits =
                     (cpu.memory.ReadVicByte((ulong)(dataAddr + rowByte0)) << 16) |
                     (cpu.memory.ReadVicByte((ulong)(dataAddr + rowByte1)) << 8) |

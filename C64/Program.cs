@@ -127,9 +127,10 @@ namespace C64
         private byte cia1Ddrb = 0x00;
         private ushort cia1TimerALatch = 0xFFFF;
         private ushort cia1TimerACounter = 0xFFFF;
-        private bool cia1TimerAJustStarted;
+        private int cia1TimerAStartDelay;
         private ushort cia1TimerBLatch = 0xFFFF;
         private ushort cia1TimerBCounter = 0xFFFF;
+        private int cia1TimerBStartDelay;
         private byte cia1Cra;
         private byte cia1Crb;
         private byte cia1Sdr;
@@ -165,13 +166,15 @@ namespace C64
         private byte cia2Ddra = 0x3F;
         private ushort cia2TimerALatch = 0xFFFF;
         private ushort cia2TimerACounter = 0xFFFF;
-        private bool cia2TimerAJustStarted;
+        private int cia2TimerAStartDelay;
         private ushort cia2TimerBLatch = 0xFFFF;
         private ushort cia2TimerBCounter = 0xFFFF;
+        private int cia2TimerBStartDelay;
         private byte cia2Cra;
         private byte cia2Crb;
         private byte cia2Sdr;
         private byte cia2IcrMask;
+        private bool cia2NmiPending;
         private byte cia2IcrStatus;
         private byte cia2TodTenths;
         private byte cia2TodSeconds;
@@ -235,7 +238,8 @@ namespace C64
             reu.OnExecuteNow = () => reu.RunDmaTransfer(cpu.memory);
             cpu.memory.OnFF00Write = (mem, _) => reu.NotifyFF00Write(mem);
             keyboard.OnHardReset = RequestPowerCycle;
-            keyboard.OnNativeLoad = LoadProgramFromNativeFileDialog;
+            keyboard.OnNativeLoad = () => LoadProgramFromNativeFileDialog(insertMedia: false);
+            keyboard.OnInsertMedia = () => LoadProgramFromNativeFileDialog(insertMedia: true);
             keyboard.OnSave = SaveProgram;
             keyboard.OnRestoreNmi = TriggerRestoreNmi;
             keyboard.OnScreenshot = () =>
@@ -305,9 +309,10 @@ namespace C64
             {
                 cia1TimerALatch = 0xFFFF;
                 cia1TimerACounter = 0xFFFF;
-                cia1TimerAJustStarted = false;
+                cia1TimerAStartDelay = 0;
                 cia1TimerBLatch = 0xFFFF;
                 cia1TimerBCounter = 0xFFFF;
+                cia1TimerBStartDelay = 0;
                 cia1Cra = 0x00;
                 cia1Crb = 0x00;
                 cia1Sdr = 0x00;
@@ -370,13 +375,15 @@ namespace C64
             {
                 cia2TimerALatch = 0xFFFF;
                 cia2TimerACounter = 0xFFFF;
-                cia2TimerAJustStarted = false;
+                cia2TimerAStartDelay = 0;
                 cia2TimerBLatch = 0xFFFF;
                 cia2TimerBCounter = 0xFFFF;
+                cia2TimerBStartDelay = 0;
                 cia2Cra = 0x00;
                 cia2Crb = 0x00;
                 cia2Sdr = 0x00;
                 cia2IcrMask = 0x00;
+                cia2NmiPending = false;
                 cia2IcrStatus = 0x00;
                 cia2TodTenths = 0x00;
                 cia2TodSeconds = 0x00;
@@ -559,7 +566,7 @@ namespace C64
                                 cpu.memory.Memory[0xDC05] = (byte)(cia1TimerACounter >> 8);
                             }
 
-                            cia1TimerAJustStarted = (value & 1) != 0 && ((cia1Cra & 1) == 0 || (value & 0x10) != 0);
+                            cia1TimerAStartDelay = TimerStartDelay(cia1Cra, value);
                             cia1Cra = NormalizeCiaControlWrite(value);
                             cpu.memory.Memory[0xDC0E] = cia1Cra;
                         }
@@ -626,6 +633,7 @@ namespace C64
                                 cpu.memory.Memory[0xDC07] = (byte)(cia1TimerBCounter >> 8);
                             }
 
+                            cia1TimerBStartDelay = TimerStartDelay(cia1Crb, value);
                             cia1Crb = NormalizeCiaControlWrite(value);
                             cpu.memory.Memory[0xDC0F] = cia1Crb;
                         }
@@ -771,7 +779,7 @@ namespace C64
                             cpu.memory.Memory[0xDD04] = (byte)(cia2TimerACounter & 0xFF);
                             cpu.memory.Memory[0xDD05] = (byte)(cia2TimerACounter >> 8);
                         }
-                        cia2TimerAJustStarted = (value & 1) != 0 && ((cia2Cra & 1) == 0 || (value & 0x10) != 0);
+                        cia2TimerAStartDelay = TimerStartDelay(cia2Cra, value);
                         cia2Cra = NormalizeCiaControlWrite(value);
                         cpu.memory.Memory[0xDD0E] = cia2Cra;
                     }
@@ -786,6 +794,7 @@ namespace C64
                             cpu.memory.Memory[0xDD06] = (byte)(cia2TimerBCounter & 0xFF);
                             cpu.memory.Memory[0xDD07] = (byte)(cia2TimerBCounter >> 8);
                         }
+                        cia2TimerBStartDelay = TimerStartDelay(cia2Crb, value);
                         cia2Crb = NormalizeCiaControlWrite(value);
                         cpu.memory.Memory[0xDD0F] = cia2Crb;
                     }
@@ -881,11 +890,11 @@ namespace C64
                 case 0xD011:
                     {
                         byte low = (byte)(cpu.memory.Memory[0xD011] & 0x7F);
-                        byte hi = (byte)(((display.CurrentRasterLine >> 8) & 0x01) << 7);
+                        byte hi = (byte)(((display.RasterLineAtRead >> 8) & 0x01) << 7);
                         return (byte)(low | hi);
                     }
                 case 0xD012:
-                    return (byte)(display.CurrentRasterLine & 0xFF);
+                    return (byte)(display.RasterLineAtRead & 0xFF);
 
                 case 0xDC00:
                     return ReadCia1PortA();
@@ -911,20 +920,16 @@ namespace C64
                     return cia2Ddra;
 
                 case 0xDD04:
-                    lock (cia2Lock)
-                        return (byte)(cia2TimerACounter & 0xFF);
-
                 case 0xDD05:
-                    lock (cia2Lock)
-                        return (byte)(cia2TimerACounter >> 8);
-
                 case 0xDD06:
-                    lock (cia2Lock)
-                        return (byte)(cia2TimerBCounter & 0xFF);
-
                 case 0xDD07:
                     lock (cia2Lock)
-                        return (byte)(cia2TimerBCounter >> 8);
+                    {
+                        ushort timer = (addr & 2) == 0
+                            ? ReadCiaTimer(cia2TimerACounter, cia2TimerALatch, cia2Cra, cia2TimerAStartDelay, (cia2Cra & 0x20) == 0)
+                            : ReadCiaTimer(cia2TimerBCounter, cia2TimerBLatch, cia2Crb, cia2TimerBStartDelay, (cia2Crb & 0x60) == 0);
+                        return (addr & 1) == 0 ? (byte)timer : (byte)(timer >> 8);
+                    }
 
                 case 0xDD08:
                 case 0xDD09:
@@ -947,25 +952,17 @@ namespace C64
                     return cia2Crb;
 
                 case 0xDC04:
-                    {
-                        lock (cia1Lock)
-                            return (byte)(cia1TimerACounter & 0xFF);
-                    }
                 case 0xDC05:
-                    {
-                        lock (cia1Lock)
-                            return (byte)(cia1TimerACounter >> 8);
-                    }
                 case 0xDC06:
-                    {
-                        lock (cia1Lock)
-                            return (byte)(cia1TimerBCounter & 0xFF);
-                    }
                 case 0xDC07:
+                    lock (cia1Lock)
                     {
-                        lock (cia1Lock)
-                            return (byte)(cia1TimerBCounter >> 8);
+                        ushort timer = (addr & 2) == 0
+                            ? ReadCiaTimer(cia1TimerACounter, cia1TimerALatch, cia1Cra, cia1TimerAStartDelay, (cia1Cra & 0x20) == 0)
+                            : ReadCiaTimer(cia1TimerBCounter, cia1TimerBLatch, cia1Crb, cia1TimerBStartDelay, (cia1Crb & 0x60) == 0);
+                        return (addr & 1) == 0 ? (byte)timer : (byte)(timer >> 8);
                     }
+
                 case 0xDC08:
                 case 0xDC09:
                 case 0xDC0A:
@@ -1470,6 +1467,41 @@ namespace C64
             UpdateCiaTodMirror(0xDD08, cia2TodTenths, cia2TodSeconds, cia2TodMinutes, cia2TodHours);
         }
 
+        private const int TimerStartPending = -1;
+
+        private static int TimerStartDelay(byte control, byte value)
+        {
+            bool starting = (control & 1) == 0 || (value & 0x10) != 0;
+            return (value & 1) != 0 && starting ? TimerStartPending : 0;
+        }
+
+        private static uint Phi2Ticks(uint cycles, ref int startDelay)
+        {
+            // The control write lands on the last cycle of the instruction.
+            // Counting starts two PHI2 cycles after a start or forced reload.
+            if (startDelay == TimerStartPending)
+            {
+                startDelay = 2;
+                return 0;
+            }
+
+            int skipped = Math.Min((int)cycles, startDelay);
+            startDelay -= skipped;
+            return cycles - (uint)skipped;
+        }
+
+        private ushort ReadCiaTimer(ushort counter, ushort latch, byte control, int startDelay, bool countsPhi2)
+        {
+            // Preview on a copy. The normal timer step still delivers each
+            // underflow once, including any that occurred during a VIC stall.
+            if (countsPhi2 && (control & 1) != 0)
+            {
+                uint ticks = Phi2Ticks((uint)display.CyclesToRegisterRead(), ref startDelay);
+                CountUnderflows(ref counter, latch, ticks, (control & 0x08) != 0, ref control);
+            }
+            return counter;
+        }
+
         /// <summary>Advances a CIA timer by the supplied ticks, handling reload, one-shot mode, and repeated underflows.</summary>
         /// <param name="counter">The timer counter to decrement.</param>
         /// <param name="latch">The timer latch value used when the counter reloads.</param>
@@ -1528,9 +1560,7 @@ namespace C64
                 }
                 cia1Pa6PrescalerPrevState = pa6Current;
 
-                // The control write lands on the last cycle of the instruction.
-                uint ticksA = (cia1Cra & 0x20) != 0 ? cntPulses : cia1TimerAJustStarted ? 0 : cycles;
-                cia1TimerAJustStarted = false;
+                uint ticksA = (cia1Cra & 0x20) != 0 ? cntPulses : Phi2Ticks(cycles, ref cia1TimerAStartDelay);
                 int underA = CountUnderflows(
                     ref cia1TimerACounter,
                     cia1TimerALatch,
@@ -1550,7 +1580,7 @@ namespace C64
                 int tbMode = (cia1Crb >> 5) & 0x03;
                 uint ticksB;
                 if (tbMode == 0)
-                    ticksB = cycles;
+                    ticksB = Phi2Ticks(cycles, ref cia1TimerBStartDelay);
                 else if (tbMode == 1)
                     ticksB = cntPulses;
                 else if (tbMode == 2)
@@ -1605,16 +1635,18 @@ namespace C64
         {
             if (cycles == 0) return;
 
-            bool raiseNmi = false;
+            bool raiseNmi;
             lock (cia2Lock)
             {
+                raiseNmi = cia2NmiPending;
+                cia2NmiPending = false;
                 uint cntPulses = cia2CntPulseBudget;
                 cia2CntPulseBudget = 0;
                 bool cntHighObserved = cia2CntInHigh || cia2CntHighSeen;
                 cia2CntHighSeen = false;
 
-                uint ticksA = (cia2Cra & 0x20) != 0 ? cntPulses : cia2TimerAJustStarted ? 0 : cycles;
-                cia2TimerAJustStarted = false;
+                uint ticksA = (cia2Cra & 0x20) != 0 ? cntPulses : Phi2Ticks(cycles, ref cia2TimerAStartDelay);
+                bool timerAOnLastCycle = (cia2Cra & 0x21) == 1 && ticksA == cia2TimerACounter + 1;
                 int underA = CountUnderflows(
                     ref cia2TimerACounter,
                     cia2TimerALatch,
@@ -1627,13 +1659,15 @@ namespace C64
                 if ((cia2Cra & 0x40) != 0 && underA > 0)
                     cntPulses = Math.Max(cntPulses, (uint)underA);
 
-                uint ticksB = cycles;
+                uint ticksB;
                 int tbMode = (cia2Crb >> 5) & 0x03;
-                if (tbMode == 1)
+                if (tbMode == 0)
+                    ticksB = Phi2Ticks(cycles, ref cia2TimerBStartDelay);
+                else if (tbMode == 1)
                     ticksB = cntPulses;
                 else if (tbMode == 2)
                     ticksB = (uint)Math.Max(underA, 0);
-                else if (tbMode == 3)
+                else
                     ticksB = cntHighObserved ? (uint)Math.Max(underA, 0) : 0u;
 
                 if (ticksB > 0)
@@ -1654,12 +1688,20 @@ namespace C64
                 if (underA > 0)
                     cia2IcrStatus |= 0x01;
 
-                if ((cia2IcrStatus & cia2IcrMask & 0x1F) != 0)
+                int sources = cia2IcrStatus & cia2IcrMask & 0x1F;
+                if (sources != 0)
                 {
                     bool wasSet = (cia2IcrStatus & 0x80) != 0;
                     cia2IcrStatus |= 0x80;
                     if (!wasSet)
-                        raiseNmi = true;
+                    {
+                        // Latch the edge now, even if it missed the 6510's
+                        // interrupt poll and the next instruction reads ICR.
+                        if (sources == 1 && timerAOnLastCycle)
+                            cia2NmiPending = true;
+                        else
+                            raiseNmi = true;
+                    }
                 }
                 else
                 {
@@ -1914,6 +1956,10 @@ namespace C64
             }
 
             byte currentDevice = mem[0x00BA];
+            // A raw tape is a pulse stream. Let the ROM control the datasette.
+            if (currentDevice == 1 && datasette.HasTape && string.Equals(Path.GetExtension(lastHostLoadedFile), ".tap", StringComparison.OrdinalIgnoreCase))
+                return;
+
             if (currentDevice == 8 && drive.HasMedia && iecBus.HasFullDrive && Native1541LoadEnabled)
                 return;
 
@@ -2180,6 +2226,16 @@ namespace C64
         /// <param name="requestedName">The C64 filename requested by the caller, or null to select a default.</param>
         private string? ResolveKernelLoadPath(string? requestedName)
         {
+            if (lastHostLoadedFile is not null && File.Exists(lastHostLoadedFile))
+            {
+                string ext = Path.GetExtension(lastHostLoadedFile).ToLowerInvariant();
+                if (ext == ".t64" && cpu.memory.Memory[0x00BA] == 1)
+                    return lastHostLoadedFile;
+                if (ext == ".prg" && (requestedName == "*" ||
+                    string.Equals(requestedName, Path.GetFileNameWithoutExtension(lastHostLoadedFile), StringComparison.OrdinalIgnoreCase)))
+                    return lastHostLoadedFile;
+            }
+
             if (!string.IsNullOrWhiteSpace(requestedName))
             {
                 string name = requestedName.Trim().Trim('"', '\'');
@@ -2845,31 +2901,64 @@ namespace C64
             return created;
         }
 
-        /// <summary>Loads a host file chosen directly from the platform-native file dialog.</summary>
-        private void LoadProgramFromNativeFileDialog()
+        private void LoadProgramFromNativeFileDialog(bool insertMedia)
         {
-            bool wasPaused = IsPaused;
+            bool pauseAfterDialog = IsPaused;
             SetPaused(true);
-            display.RedrawScreen();
 
             try
             {
-                string? path = NativeLoadFileDialog.Prompt();
-                if (!string.IsNullOrWhiteSpace(path))
-                {
-                    SetPaused(false);
-                    pendingLoads.Enqueue((path, true));
-                }
+                display.RedrawScreen();
+                string? path = NativeLoadFileDialog.Prompt(insertMedia);
+                if (string.IsNullOrWhiteSpace(path))
+                    return;
+
+                if (insertMedia)
+                    InsertMedia(path);
                 else
                 {
-                    SetPaused(wasPaused);
+                    pendingLoads.Enqueue((path, true));
+                    pauseAfterDialog = false;
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
             {
-                SetPaused(wasPaused);
-                Console.Error.WriteLine($"Native load picker failed: {ex.Message}");
+                display.ShowTemporaryMessage("COULD NOT LOAD FILE", 2000);
+                Console.Error.WriteLine($"Could not load file: {ex.Message}");
             }
+            finally
+            {
+                SetPaused(pauseAfterDialog);
+            }
+        }
+
+        private void InsertMedia(string path)
+        {
+            switch (Path.GetExtension(path).ToLowerInvariant())
+            {
+                case ".d64":
+                    iecBus.ChangeDisk(path);
+                    break;
+                case ".tap":
+                    datasette.AttachTap(File.ReadAllBytes(path));
+                    break;
+                case ".t64":
+                    TapeLoader.ReadT64(File.ReadAllBytes(path));
+                    datasette.Eject();
+                    break;
+                case ".prg":
+                    // Leave RAM intact until the program calls KERNAL LOAD on device 8.
+                    if (new FileInfo(path).Length < 3)
+                        throw new InvalidDataException("PRG file is too small.");
+                    iecBus.ChangeDisk(null);
+                    break;
+                default:
+                    display.ShowTemporaryMessage("CHOOSE D64, TAP, T64 OR PRG", 2000);
+                    return;
+            }
+
+            SetLastHostLoadedFile(path);
+            display.ShowTemporaryMessage($"INSERTED {Path.GetFileName(path)}", 2000);
         }
 
         /// <summary>
@@ -2911,7 +3000,6 @@ namespace C64
                 else if (ext == ".d64")
                 {
                     EjectDriveMedia();
-                    drive.AttachD64(path);
                     iecBus.AttachD64(path);
                     SetLastHostLoadedFile(path);
                     IReadOnlyList<string> files = drive.ListFiles();

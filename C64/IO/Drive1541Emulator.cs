@@ -91,8 +91,10 @@ namespace C64.IO
         /// <param name="path">The path of the attached disk image.</param>
         public void AttachD64(string path)
         {
-            disk.Attach(D64Image.Load(path));
+            AttachD64(D64Image.Load(path));
         }
+
+        public void AttachD64(D64Image image) => disk.Attach(image);
 
         /// <summary>Ejects the currently attached disk image from the drive emulation context.</summary>
         public void Eject()
@@ -137,8 +139,12 @@ namespace C64.IO
                 return true;
             }
 
-            if (command[2] != 'E')
+            if (command[2] != 'E' || command.Count > 0x2A)
                 return false;
+
+            // DOS receives the command at $0200-$0229. M-E can jump into
+            // code carried in the command itself, after the address bytes.
+            command.CopyTo(ram, 0x0200);
 
             // The KERNAL trap bypassed DOS. Let an RTS resume the interrupted drive code.
             BeginLowLevelActivity();
@@ -235,9 +241,14 @@ namespace C64.IO
 
             byte track = ram[0x06 + 2 * addr];
             byte sector = ram[0x07 + 2 * addr];
-            if (!disk.TryReadSector(track, sector, out byte[] sectorBytes))
+            if (!disk.TryReadSector(track, sector, out byte[] sectorBytes, out byte id1, out byte id2))
                 return;
 
+            // The next job may use the ROM controller. It seeks relative to
+            // $22 and compares sector headers against the ID at $12/$13.
+            ram[0x12] = id1;
+            ram[0x13] = id2;
+            ram[0x22] = track;
             Array.Copy(sectorBytes, 0, ram, 0x0300 + 256 * addr, sectorBytes.Length);
             ram[addr] = 0x01;
         }
@@ -370,7 +381,7 @@ namespace C64.IO
             private int stepperPhase = -1;
             private bool motorOn;
             private bool byteReadyHigh = true;
-            private byte currentByte = 0x55;
+            private int readShiftRegister = 0x55;
 
             /// <summary>Resets the mechanism to a plausible power-on head position and clears cached track data.</summary>
             public void Reset()
@@ -382,7 +393,7 @@ namespace C64.IO
                 stepperPhase = -1;
                 motorOn = false;
                 byteReadyHigh = true;
-                currentByte = 0x55;
+                readShiftRegister = 0x55;
                 trackBytes = [];
             }
 
@@ -405,7 +416,7 @@ namespace C64.IO
                 motorOn = false;
                 byteReadyHigh = true;
                 trackBytes = [];
-                currentByte = 0x55;
+                readShiftRegister = 0x55;
             }
 
             /// <summary>Updates motor and stepper state from VIA2 port B control outputs.</summary>
@@ -447,7 +458,7 @@ namespace C64.IO
                 while (cycleRemainder >= cyclesPerByte)
                 {
                     cycleRemainder -= cyclesPerByte;
-                    currentByte = trackBytes[byteIndex++];
+                    readShiftRegister = ((readShiftRegister << 8) | trackBytes[byteIndex++]) & 0x3FF;
                     if (byteIndex >= trackBytes.Length)
                         byteIndex = 0;
 
@@ -462,7 +473,7 @@ namespace C64.IO
             /// <summary>Reads the current GCR byte exposed through VIA2 port A.</summary>
             public byte ReadPortA()
             {
-                return currentByte;
+                return (byte)readShiftRegister;
             }
 
             /// <summary>Reads disk-side status bits exposed through VIA2 port B inputs.</summary>
@@ -478,12 +489,14 @@ namespace C64.IO
             /// <param name="track">The one-based disk track.</param>
             /// <param name="sector">The zero-based sector number.</param>
             /// <param name="sectorBytes">Receives the 256-byte sector payload.</param>
-            public bool TryReadSector(int track, int sector, out byte[] sectorBytes)
+            public bool TryReadSector(int track, int sector, out byte[] sectorBytes, out byte id1, out byte id2)
             {
                 sectorBytes = [];
+                id1 = id2 = 0;
                 if (image is null || !image.TryReadSector(track, sector, out sectorBytes))
                     return false;
 
+                image.TryGetDiskId(out id1, out id2);
                 // A loader can start stepping the head directly after a DOS read.
                 halfTrack = track * 2;
                 EnsureTrackLoaded();
@@ -493,7 +506,9 @@ namespace C64.IO
             /// <summary>Determines whether the disk sync input should read high.</summary>
             private bool IsSyncHigh()
             {
-                return currentByte != 0xFF;
+                // SYNC is active low after ten consecutive ones. A single
+                // $FF can occur within GCR data and must still clock BYTE READY.
+                return readShiftRegister != 0x3FF;
             }
 
             /// <summary>Ensures the cached GCR stream matches the current whole track.</summary>
@@ -506,7 +521,7 @@ namespace C64.IO
                 currentTrack = track;
                 byteIndex = 0;
                 cycleRemainder = 0;
-                currentByte = 0x55;
+                readShiftRegister = 0x55;
                 trackBytes = image is null ? [] : BuildGcrTrack(image, track);
             }
 
