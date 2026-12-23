@@ -65,6 +65,7 @@ namespace C64.CPU
         private int cyclesThisOperation = 0;
         private long totalCycles;
         public Action<int>? OnCyclesExecuted;
+        internal int StoreCycle { get; private set; }
         private int externalStallCycles;
         public bool PacingEnabled { get; set; } = true;
 
@@ -293,6 +294,7 @@ namespace C64.CPU
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         public void Execute(byte opcode)
         {
+            StoreCycle = 0;
             switch (opcode)
             {
                 #region Documented Opcodes
@@ -1704,95 +1706,91 @@ namespace C64.CPU
 
         #region ST*
 
+        private void Store(ulong address, byte value, int cycles)
+        {
+            // I/O callbacks run before the instruction advances the raster.
+            // STA/STX/STY drive the bus on the last cycle, even if BA just fell.
+            StoreCycle = cycles;
+            WriteByteToMemory(address, value);
+            cyclesThisOperation += cycles;
+        }
+
         /// <summary>Stores A at the absolute effective address.</summary>
         private void STA_AB()
         {
-            WriteByteToMemory(Absolute(), registers.A);
-            cyclesThisOperation += 4;
+            Store(Absolute(), registers.A, 4);
         }
 
         /// <summary>Stores A at the absolute X-indexed effective address.</summary>
         private void STA_ABX()
         {
-            WriteByteToMemory(X_Indexed_Absolute(false), registers.A);
-            cyclesThisOperation += 5;
+            Store(X_Indexed_Absolute(false), registers.A, 5);
         }
 
         /// <summary>Stores A at the absolute Y-indexed effective address.</summary>
         private void STA_ABY()
         {
-            WriteByteToMemory(Y_Indexed_Absolute(false), registers.A);
-            cyclesThisOperation += 5;
+            Store(Y_Indexed_Absolute(false), registers.A, 5);
         }
 
         /// <summary>Stores A at the zero-page effective address.</summary>
         private void STA_ZP()
         {
-            WriteByteToMemory(Zero_Page(), registers.A);
-            cyclesThisOperation += 3;
+            Store(Zero_Page(), registers.A, 3);
         }
 
         /// <summary>Stores A at the zero-page X-indexed effective address.</summary>
         private void STA_ZPX()
         {
-            WriteByteToMemory(X_Indexed_Zero_Page(), registers.A);
-            cyclesThisOperation += 4;
+            Store(X_Indexed_Zero_Page(), registers.A, 4);
         }
 
         /// <summary>Stores A at the indexed-indirect zero-page effective address.</summary>
         private void STA_ZPIX()
         {
-            WriteByteToMemory(X_Indexed_Zero_Page_Indirect(), registers.A);
-            cyclesThisOperation += 6;
+            Store(X_Indexed_Zero_Page_Indirect(), registers.A, 6);
         }
 
         /// <summary>Stores A at the indirect-indexed zero-page effective address.</summary>
         private void STA_ZPIY()
         {
-            WriteByteToMemory(Zero_Page_Indirect_Y_Indexed(false), registers.A);
-            cyclesThisOperation += 6;
+            Store(Zero_Page_Indirect_Y_Indexed(false), registers.A, 6);
         }
 
         /// <summary>Stores X at the absolute effective address.</summary>
         private void STX_AB()
         {
-            WriteByteToMemory(Absolute(), registers.X);
-            cyclesThisOperation += 4;
+            Store(Absolute(), registers.X, 4);
         }
 
         /// <summary>Stores X at the zero-page effective address.</summary>
         private void STX_ZP()
         {
-            WriteByteToMemory(Zero_Page(), registers.X);
-            cyclesThisOperation += 3;
+            Store(Zero_Page(), registers.X, 3);
         }
 
         /// <summary>Stores X at the zero-page Y-indexed effective address.</summary>
         private void STX_ZPY()
         {
-            WriteByteToMemory(Y_Indexed_Zero_Page(), registers.X);
-            cyclesThisOperation += 4;
+            Store(Y_Indexed_Zero_Page(), registers.X, 4);
         }
 
         /// <summary>Stores Y at the absolute effective address.</summary>
         private void STY_AB()
         {
-            WriteByteToMemory(Absolute(), registers.Y);
-            cyclesThisOperation += 4;
+            Store(Absolute(), registers.Y, 4);
         }
 
         /// <summary>Stores Y at the zero-page effective address.</summary>
         private void STY_ZP()
         {
-            WriteByteToMemory(Zero_Page(), registers.Y);
-            cyclesThisOperation += 3;
+            Store(Zero_Page(), registers.Y, 3);
         }
 
         /// <summary>Stores Y at the zero-page X-indexed effective address.</summary>
         private void STY_ZPX()
         {
-            WriteByteToMemory(X_Indexed_Zero_Page(), registers.Y);
-            cyclesThisOperation += 4;
+            Store(X_Indexed_Zero_Page(), registers.Y, 4);
         }
 
         #endregion ST*
