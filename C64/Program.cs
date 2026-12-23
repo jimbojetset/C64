@@ -1702,10 +1702,7 @@ namespace C64
             uint step = (uint)cycles;
             uint vicSteal = display.StepCycles(step, accountBusSteal: true);
             if (vicSteal > 0)
-            {
                 cpu.RequestExternalStallCycles((int)vicSteal);
-                _ = display.StepCycles(vicSteal, accountBusSteal: false);
-            }
 
             int reuStall = reu.ConsumePendingStallCycles();
             if (reuStall > 0)

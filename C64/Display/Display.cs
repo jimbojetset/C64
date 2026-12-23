@@ -1017,10 +1017,10 @@ namespace C64.Display
         }
 
         /// <summary>
-        /// Advances VIC raster timing by CPU cycles and optionally returns bus-steal stall cycles for the CPU.
+        /// Advances the raster through the requested CPU cycles and any intervening VIC stalls.
         /// </summary>
         /// <param name="cycles">The number of emulated CPU cycles to advance.</param>
-        /// <param name="accountBusSteal">The account bus steal value used by the operation.</param>
+        /// <param name="accountBusSteal">False when the CPU is already stalled by the REU.</param>
         public uint StepCycles(uint cycles, bool accountBusSteal)
         {
             if (cycles == 0 || isResetting)
@@ -1043,14 +1043,12 @@ namespace C64.Display
                     ClearRasterWriteEventsForLine(currentRasterLine);
                     RaiseRasterIrqForLine(currentRasterLine, mem);
                     ProcessRasterLine(currentRasterLine, mem);
-                    if (accountBusSteal)
-                        BuildLineBusStealMask(currentRasterLine, mem, busStealMask);
-                    else
-                        Array.Clear(busStealMask, 0, busStealMask.Length);
+                    BuildLineBusStealMask(currentRasterLine, mem, busStealMask);
                 }
 
                 int toBoundary = CyclesPerRasterLine - rasterCycleInLine;
                 int step = (int)Math.Min(cycles, (uint)toBoundary);
+                cycles -= (uint)step;
 
                 if (accountBusSteal)
                 {
@@ -1058,13 +1056,15 @@ namespace C64.Display
                     int end = start + step;
                     for (int c = start; c < end; c++)
                     {
-                        if (busStealMask[c])
-                            stolen++;
+                        if (!busStealMask[c]) continue;
+
+                        // A stolen cycle advances the raster but leaves a CPU cycle to run.
+                        stolen++;
+                        cycles++;
                     }
                 }
 
                 rasterCycleInLine += step;
-                cycles -= (uint)step;
 
                 if (rasterCycleInLine >= CyclesPerRasterLine)
                 {
@@ -1102,8 +1102,10 @@ namespace C64.Display
             bool badline = den && line >= 0x30 && line <= 0xF7 && ((line & 0x07) == yScroll);
             if (badline)
             {
-
-                for (int c = 15; c <= 54 && c < mask.Length; c++)
+                // PAL BA goes low on cycle 12, three cycles before the 40 matrix
+                // fetches (15-54). Approximate the whole interval as a read stall
+                // since the 6510 runs a complete instruction at a time.
+                for (int c = 11; c < 54; c++)
                     mask[c] = true;
             }
 

@@ -202,6 +202,9 @@ namespace C64.CPU
                             continue;
                         }
 
+                        // IRQ/NMI entry takes seven cycles on the bus. The CIAs and
+                        // VIC must advance through those cycles along with the 6510.
+                        int beforeCycles = cyclesThisOperation;
                         while (NMI_Buffer.TryDequeue(out ulong nmiValue))
                         {
                             if (nmiValue != 0xFFFA)
@@ -218,7 +221,6 @@ namespace C64.CPU
                         }
                         if (!registers.Flags.I && Volatile.Read(ref irqLineAsserted) != 0)
                             ProcessIRQ();
-                        int beforeCycles = cyclesThisOperation;
                         Execute(GetNextByteInstruction());
                         int deltaCycles = cyclesThisOperation - beforeCycles;
                         if (deltaCycles > 0)
