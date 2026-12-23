@@ -3134,6 +3134,9 @@ namespace C64.CPU
         /// <summary>Restores processor status and the program counter after an interrupt.</summary>
         private void RTI()
         {
+            // The discarded fetch after RTI still reaches the bus. An RTI
+            // executed at CIA2's SDR ($DD0C) acknowledges the ICR at $DD0D.
+            _ = ReadByteFromMemory(registers.PC);
             byte flags = PopByteFromStack();
             byte lo = PopByteFromStack();
             byte hi = PopByteFromStack();

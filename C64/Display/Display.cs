@@ -30,9 +30,12 @@ namespace C64.Display
 
         private const int PalRasterLines = 312;
         private const int CyclesPerRasterLine = 63;
+        // Raster cycle indices are zero-based. PAL cycle 14 samples RC.
+        private const int BadLineBaStart = 11;
+        private const int RowCounterCycle = 13;
+        private const int MatrixFetchEnd = 54;
 
         private const int VisibleTop = 51;
-        private const int VisibleBottom = 250;
 
         private static readonly int[] C64Palette =
         [
@@ -68,16 +71,12 @@ namespace C64.Display
         private readonly bool[] spriteDisplayActive = new bool[8];
         private readonly int[] spriteDisplayFrameX = new int[8];
         private readonly int[] spriteDisplayMcBase = new int[8];
-        private readonly byte[] spriteDisplayPointer = new byte[8];
-        private readonly int[] spriteDisplayBank = new int[8];
         private readonly byte[] spriteDisplayColor = new byte[8];
         private readonly byte[] spriteDisplayMc1Color = new byte[8];
         private readonly byte[] spriteDisplayMc2Color = new byte[8];
         private readonly bool[] spriteDisplayXExpand = new bool[8];
-        private readonly bool[] spriteDisplayYExpand = new bool[8];
         private readonly bool[] spriteDisplayMulticolor = new bool[8];
         private readonly bool[] spriteDisplayPriority = new bool[8];
-        private readonly bool[] spriteDisplayLivePointer = new bool[8];
         private readonly bool[] spriteDisplayYExpandPhase = new bool[8];
         private readonly bool[] spriteDisplayCrunchApplied = new bool[8];
         private readonly bool[] spriteDisplayCrunched = new bool[8];
@@ -87,8 +86,14 @@ namespace C64.Display
         private bool verticalBorderOpenedThisFrame;
 
         private readonly byte[] cachedScreenRow = new byte[40];
-        private readonly byte[][] cachedBitmapRows = new byte[8][];
-        private readonly int[] cachedBitmapRowNum = new int[8];
+        private readonly byte[] cachedColorRow = new byte[40];
+        private readonly byte[] spritePointers = new byte[8];
+        private bool badLinesEnabled;
+        private bool fetchMatrix;
+        private bool resetRowCounter;
+        private int videoCounterBase;
+        private int rowCounter = 7;
+        private bool displayState;
 
         private IntPtr window;
         private IntPtr glContext;
@@ -182,13 +187,32 @@ namespace C64.Display
 
             ushort vicAddress = (ushort)(address & 0xFFFF);
             int cycle = rasterCycleInLine;
-            if (cycle < 0)
-                cycle = 0;
-            else if (cycle >= CyclesPerRasterLine)
-                cycle = CyclesPerRasterLine - 1;
+            // Writes arrive at instruction start. Allow for a stalled opcode
+            // fetch and approximate the bus write as the last cycle of STA abs.
+            while (cycle > 0 && cycle < CyclesPerRasterLine && busStealMask[cycle])
+                cycle++;
+            int writeCycle = cycle + 3;
 
             lock (rasterWriteEventLock)
-                rasterWriteEvents[line].Add(new RasterWriteEvent(cycle, vicAddress, oldValue, newValue));
+                rasterWriteEvents[line].Add(new RasterWriteEvent(writeCycle, vicAddress, oldValue, newValue));
+
+            if (vicAddress == 0xD011)
+            {
+                if (line == 0x30 && (newValue & 0x10) != 0)
+                    badLinesEnabled = true;
+
+                // RC is sampled during the first half of PAL cycle 14. A store
+                // in the second half can still start matrix DMA (FLI).
+                if (writeCycle <= RowCounterCycle)
+                {
+                    fetchMatrix = IsBadLine(line, newValue);
+                    if (writeCycle < RowCounterCycle)
+                        resetRowCounter = fetchMatrix;
+
+                    int start = Math.Max(BadLineBaStart, writeCycle + 1);
+                    Array.Fill(busStealMask, fetchMatrix, start, MatrixFetchEnd - start);
+                }
+            }
 
             if (IsSpriteRasterRegister(vicAddress))
             {
@@ -224,16 +248,12 @@ namespace C64.Display
             Array.Clear(spriteDisplayActive, 0, spriteDisplayActive.Length);
             Array.Clear(spriteDisplayFrameX, 0, spriteDisplayFrameX.Length);
             Array.Clear(spriteDisplayMcBase, 0, spriteDisplayMcBase.Length);
-            Array.Clear(spriteDisplayPointer, 0, spriteDisplayPointer.Length);
-            Array.Clear(spriteDisplayBank, 0, spriteDisplayBank.Length);
             Array.Clear(spriteDisplayColor, 0, spriteDisplayColor.Length);
             Array.Clear(spriteDisplayMc1Color, 0, spriteDisplayMc1Color.Length);
             Array.Clear(spriteDisplayMc2Color, 0, spriteDisplayMc2Color.Length);
             Array.Clear(spriteDisplayXExpand, 0, spriteDisplayXExpand.Length);
-            Array.Clear(spriteDisplayYExpand, 0, spriteDisplayYExpand.Length);
             Array.Clear(spriteDisplayMulticolor, 0, spriteDisplayMulticolor.Length);
             Array.Clear(spriteDisplayPriority, 0, spriteDisplayPriority.Length);
-            Array.Clear(spriteDisplayLivePointer, 0, spriteDisplayLivePointer.Length);
             Array.Clear(spriteDisplayYExpandPhase, 0, spriteDisplayYExpandPhase.Length);
             Array.Clear(spriteDisplayCrunchApplied, 0, spriteDisplayCrunchApplied.Length);
             Array.Clear(spriteDisplayCrunched, 0, spriteDisplayCrunched.Length);
@@ -241,8 +261,10 @@ namespace C64.Display
             ClearRasterWriteEvents();
             ClearFramebuffers();
 
-            for (int i = 0; i < cachedBitmapRowNum.Length; i++)
-                cachedBitmapRowNum[i] = -1;
+            badLinesEnabled = false;
+            displayState = false;
+            videoCounterBase = 0;
+            rowCounter = 7;
             isResetting = false;
         }
 
@@ -1042,7 +1064,9 @@ namespace C64.Display
                 {
                     ClearRasterWriteEventsForLine(currentRasterLine);
                     RaiseRasterIrqForLine(currentRasterLine, mem);
-                    ProcessRasterLine(currentRasterLine, mem);
+                    UpdateSpriteDisplayStateForLine(currentRasterLine, mem);
+                    if (currentRasterLine == 0x30)
+                        badLinesEnabled = (mem[0xD011] & 0x10) != 0;
                     BuildLineBusStealMask(currentRasterLine, mem, busStealMask);
                 }
 
@@ -1062,6 +1086,14 @@ namespace C64.Display
                         stolen++;
                         cycles++;
                     }
+                }
+
+                // VC and RC are set up on PAL cycle 14, once per line even if a
+                // later register change causes the renderer to repaint it.
+                if (rasterCycleInLine <= RowCounterCycle && rasterCycleInLine + step > RowCounterCycle)
+                {
+                    BeginGraphicsLine(currentRasterLine, mem);
+                    ProcessRasterLine(currentRasterLine, mem);
                 }
 
                 rasterCycleInLine += step;
@@ -1092,48 +1124,84 @@ namespace C64.Display
         /// <param name="line">The raster line to process.</param>
         /// <param name="mem">The emulated memory buffer to inspect or update.</param>
         /// <param name="mask">The bus-steal mask to populate.</param>
-        private static void BuildLineBusStealMask(int line, byte[] mem, bool[] mask)
+        private void BuildLineBusStealMask(int line, byte[] mem, bool[] mask)
         {
             Array.Clear(mask, 0, mask.Length);
 
-            bool den = (mem[0xD011] & 0x10) != 0;
-            int yScroll = mem[0xD011] & 0x07;
-
-            bool badline = den && line >= 0x30 && line <= 0xF7 && ((line & 0x07) == yScroll);
-            if (badline)
+            fetchMatrix = IsBadLine(line, mem[0xD011]);
+            resetRowCounter = fetchMatrix;
+            if (fetchMatrix)
             {
                 // PAL BA goes low on cycle 12, three cycles before the 40 matrix
                 // fetches (15-54). Approximate the whole interval as a read stall
                 // since the 6510 runs a complete instruction at a time.
-                for (int c = 11; c < 54; c++)
-                    mask[c] = true;
+                Array.Fill(mask, true, BadLineBaStart, MatrixFetchEnd - BadLineBaStart);
             }
 
-            byte spriteEnable = mem[0xD015];
-            byte spriteYExpand = mem[0xD017];
+            // Each sprite needs two CPU bus phases, preceded by three cycles
+            // of BA warning. Adjacent sprites share the warning interval.
+            // Sprite 0 starts fetching at PAL cycle 58. Later slots wrap.
             for (int s = 0; s < 8; s++)
             {
-                int spriteBit = 1 << s;
-                if ((spriteEnable & spriteBit) == 0)
+                bool starts = (mem[0xD015] & (1 << s)) != 0 && mem[0xD001 + 2 * s] == (line & 0xFF);
+                // A multiplexer can set the next Y while this sprite is still being fetched.
+                bool repeatRow = (mem[0xD017] & (1 << s)) != 0 && !spriteDisplayYExpandPhase[s];
+                bool continues = spriteDisplayActive[s] && (spriteDisplayMcBase[s] < 60 || repeatRow);
+                if (!starts && !spriteDisplayActive[s])
                     continue;
-
-                int spriteY = mem[0xD001 + s * 2];
-                int height = (spriteYExpand & spriteBit) != 0 ? 42 : 21;
-                int spriteRow = (line & 0xFF) - spriteY - 1;
-                if (spriteRow >= 0 && spriteRow < height)
+                int first = 54 + 2 * s;
+                for (int c = first; c < first + 5; c++)
                 {
-
-                    int baseCycle = 55 + s;
-                    if (baseCycle < mask.Length)
-                        mask[baseCycle] = true;
+                    if (c < CyclesPerRasterLine)
+                        mask[c] |= starts || continues;
+                    else
+                        mask[c - CyclesPerRasterLine] |= spriteDisplayActive[s];
                 }
+            }
+        }
+
+        private bool IsBadLine(int line, byte d011) =>
+            badLinesEnabled && line >= 0x30 && line <= 0xF7 && (line & 7) == (d011 & 7);
+
+        private void BeginGraphicsLine(int line, byte[] mem)
+        {
+            if (line == 0)
+            {
+                videoCounterBase = 0;
+                displayState = false;
+            }
+
+            if (displayState && rowCounter == 7)
+            {
+                videoCounterBase = (videoCounterBase + 40) & 0x3FF;
+                displayState = false;
+            }
+            else if (displayState)
+                rowCounter++;
+
+            if (!fetchMatrix)
+                return;
+
+            // A bad line reloads the 40 character/colour pairs. Subsequent
+            // lines still fetch glyphs or bitmap data from the live VIC bank.
+            displayState = true;
+            if (resetRowCounter)
+                rowCounter = 0;
+
+            int bank = GetVicBankBase(mem[0xDD00], mem[0xDD02]);
+            int screenAddr = bank + ((mem[0xD018] & 0xF0) << 6);
+            for (int col = 0; col < 40; col++)
+            {
+                int vc = (videoCounterBase + col) & 0x3FF;
+                cachedScreenRow[col] = cpu.memory.ReadVicByte((ulong)(screenAddr + vc));
+                cachedColorRow[col] = mem[0xD800 + vc];
             }
         }
 
         /// <summary>Refreshes the current raster line from memory.</summary>
         public void RefreshCurrentRasterLine()
         {
-            if (isResetting)
+            if (isResetting || rasterCycleInLine <= RowCounterCycle)
                 return;
 
             ProcessRasterLine(currentRasterLine, cpu.memory.Memory);
@@ -1179,12 +1247,8 @@ namespace C64.Display
                     if (evt.Address != vicAddress)
                         continue;
 
-                    if (IsSpriteRasterRegister(vicAddress))
+                    if (RasterCycleToFrameX(evt.Cycle) > FramePlayfieldX)
                         return evt.OldValue;
-
-                    return RasterCycleToFrameX(evt.Cycle) <= FramePlayfieldX
-                        ? evt.NewValue
-                        : evt.OldValue;
                 }
             }
 
@@ -1231,14 +1295,11 @@ namespace C64.Display
         /// <param name="mem">The emulated memory buffer to inspect or update.</param>
         private void ProcessRasterLine(int line, byte[] mem)
         {
-            int frameY = line - FrameFirstRasterLine;
-            if (line >= FrameFirstRasterLine && line <= FrameLastRasterLine)
-                FillFrameLineWithBorderEvents(frameY, line, 0, FrameW - 1, (byte)(mem[0xD020] & 0x0F));
-
-            UpdateSpriteDisplayStateForLine(line, mem);
-
             if (line < FrameFirstRasterLine || line > FrameLastRasterLine)
                 return;
+
+            int frameY = line - FrameFirstRasterLine;
+            FillFrameLineWithBorderEvents(frameY, line, 0, FrameW - 1, (byte)(mem[0xD020] & 0x0F));
 
             byte d011 = GetRasterLineStartValue(line, 0xD011, mem[0xD011]);
             byte d016 = GetRasterLineStartValue(line, 0xD016, mem[0xD016]);
@@ -1249,81 +1310,29 @@ namespace C64.Display
             byte bg3 = (byte)(GetRasterLineStartValue(line, 0xD024, mem[0xD024]) & 0x0F);
             byte dd00 = mem[0xDD00];
             byte dd02 = mem[0xDD02];
-            byte[] spritePtrs = new byte[8];
-
             int playY = line - VisibleTop;
-            int fineY = d011 & 0x07;
-
-            int fineYOffset = fineY - 3;
-            int scrolledY = playY - fineYOffset;
-            int row = scrolledY >> 3;
-            int dy = scrolledY & 0x07;
-
-            bool playfieldLine = line >= VisibleTop && line <= VisibleBottom;
-            bool matrixVisible = playfieldLine && scrolledY >= 0 && scrolledY < ScreenH;
             int bank = GetVicBankBase(dd00, dd02);
-            int screenAddr = bank + ((d018 >> 4) & 0x0F) * 0x400;
-            int spritePtrBase = screenAddr + 0x03F8;
+            int spritePtrBase = bank + ((d018 & 0xF0) << 6) + 0x03F8;
             for (int i = 0; i < 8; i++)
-                spritePtrs[i] = cpu.memory.ReadVicByte((ulong)(spritePtrBase + i));
+                spritePointers[i] = cpu.memory.ReadVicByte((ulong)(spritePtrBase + i));
 
-            if (matrixVisible)
-            {
-                for (int col = 0; col < 40; col++)
-                    cachedScreenRow[col] = cpu.memory.ReadVicByte((ulong)(screenAddr + row * 40 + col));
-
-                int bitmapAddr = bank + (((d018 & 0x08) != 0) ? 0x2000 : 0x0000);
-                cachedBitmapRows[dy] ??= new byte[40];
-                cachedBitmapRowNum[dy] = row;
-                for (int col = 0; col < 40; col++)
-                    cachedBitmapRows[dy][col] = cpu.memory.ReadVicByte((ulong)(bitmapAddr + (row * 40 + col) * 8 + dy));
-            }
-
-            byte[] colorRow = new byte[40];
-            if (matrixVisible)
-            {
-                for (int col = 0; col < 40; col++)
-                    colorRow[col] = mem[0xD800 + row * 40 + col];
-            }
-
-            RenderScanline(frameY, playY, d011, d016, d018, bg0, bg1, bg2, bg3, dd00, dd02, spritePtrs, colorRow, cachedScreenRow, cachedBitmapRows, dy, matrixVisible);
+            RenderScanline(frameY, playY, d011, d016, d018, bg0, bg1, bg2, bg3, bank);
         }
 
-        /// <summary>
-        /// Renders one visible VIC playfield scanline using the active text or bitmap mode and sprite state.
-        /// </summary>
-        /// <param name="frameY">The frame-buffer scanline to render.</param>
-        /// <param name="playY">The current VIC playfield line.</param>
-        /// <param name="d011">The VIC D011 control register value.</param>
-        /// <param name="d016">The VIC D016 control register value.</param>
-        /// <param name="d018">The VIC D018 memory pointer register value.</param>
-        /// <param name="bg0">The background color 0 index.</param>
-        /// <param name="bg1">The background color 1 index.</param>
-        /// <param name="bg2">The background color 2 index.</param>
-        /// <param name="bg3">The background color 3 index.</param>
-        /// <param name="dd00">The CIA2 port A data latch value.</param>
-        /// <param name="dd02">The CIA2 port A data direction register value.</param>
-        /// <param name="spritePtrs">The per-sprite data pointers.</param>
-        /// <param name="colorRow">The cached color RAM row for this scanline.</param>
-        /// <param name="cachedScreenRow">The cached screen RAM row for this scanline.</param>
-        /// <param name="cachedBitmapRows">The cached bitmap rows for this character row.</param>
-        /// <param name="dy">The row offset within the current character cell.</param>
-        /// <param name="matrixVisible">Whether the text or bitmap matrix is visible on this scanline.</param>
-        private void RenderScanline(int frameY, int playY, byte d011, byte d016, byte d018, byte bg0, byte bg1, byte bg2, byte bg3, byte dd00, byte dd02, byte[] spritePtrs, byte[] colorRow, byte[] cachedScreenRow, byte[][] cachedBitmapRows, int dy, bool matrixVisible)
+        private void RenderScanline(int frameY, int playY, byte d011, byte d016, byte d018, byte bg0, byte bg1, byte bg2, byte bg3, int bank)
         {
-            int bank = GetVicBankBase(dd00, dd02);
             int charAddr = bank + ((d018 >> 1) & 0x07) * 0x800;
 
             bool screenOn = (d011 & 0x10) != 0;
             bool bmm = (d011 & 0x20) != 0;
             bool ecm = (d011 & 0x40) != 0;
             bool mcm = (d016 & 0x10) != 0;
-            bool invalidBitmapMode = bmm && ecm;
+            bool invalidMode = ecm && (bmm || mcm);
 
             Array.Clear(fgLine, 0, fgLine.Length);
             Array.Clear(spriteLine, 0, spriteLine.Length);
 
-            if (!screenOn || !matrixVisible)
+            if (!screenOn || !displayState)
             {
                 bool inPlayfieldY = playY >= 0 && playY < ScreenH;
                 if (screenOn && inPlayfieldY)
@@ -1331,18 +1340,29 @@ namespace C64.Display
                 else
                     FillLineRangeWithBorderEvents(frameY, 0, ScreenW - 1, (byte)(cpu.memory.Memory[0xD020] & 0x0F));
             }
-            else if (invalidBitmapMode)
+            else if (invalidMode)
                 FillLineSolid(frameY, 0);
-            else if (bmm && mcm)
-                RenderLineMulticolorBitmap(frameY, bg0, colorRow, cachedScreenRow, cachedBitmapRows, dy);
             else if (bmm)
-                RenderLineHiresBitmap(frameY, cachedScreenRow, cachedBitmapRows, dy);
-            else if (ecm)
-                RenderLineExtendedBgText(frameY, charAddr, bg0, bg1, bg2, bg3, bank, colorRow, cachedScreenRow, dy);
-            else if (mcm)
-                RenderLineMulticolorText(frameY, charAddr, bg0, bg1, bg2, bank, colorRow, cachedScreenRow, dy);
+                RenderLineBitmap(frameY, bank + ((d018 & 8) << 10), bg0, d016);
             else
-                RenderLineStandardText(frameY, charAddr, bg0, bank, colorRow, cachedScreenRow, dy);
+            {
+                if (ecm)
+                    RenderLineExtendedBgText(frameY, charAddr, bg0, bg1, bg2, bg3, bank, cachedColorRow, cachedScreenRow, rowCounter);
+                else if (mcm)
+                    RenderLineMulticolorText(frameY, charAddr, bg0, bg1, bg2, bank, cachedColorRow, cachedScreenRow, rowCounter);
+                else
+                    RenderLineStandardText(frameY, charAddr, bg0, bank, cachedColorRow, cachedScreenRow, rowCounter);
+
+                int scroll = d016 & 7;
+                if (scroll != 0)
+                {
+                    int start = (frameY * FrameW + FramePlayfieldX) * 4;
+                    Array.Copy(renderBuf, start, renderBuf, start + scroll * 4, (ScreenW - scroll) * 4);
+                    Array.Copy(fgLine, 0, fgLine, scroll, ScreenW - scroll);
+                    Array.Clear(fgLine, 0, scroll);
+                    FillFrameLineRange(frameY, FramePlayfieldX, FramePlayfieldX + scroll - 1, C64Palette[bg0]);
+                }
+            }
 
             int rasterLine = frameY + FrameFirstRasterLine;
             bool horizontalBorderOpen = horizontalBorderOpenedThisFrame || HasRasterBitChange(rasterLine, 0xD016, 0x08);
@@ -1351,7 +1371,7 @@ namespace C64.Display
             ApplyOuterBorders(frameY, horizontalBorderOpen);
             ApplyInnerBorders(frameY, playY, d011, d016, horizontalBorderOpen, verticalBorderOpen);
 
-            RenderSpritesScanline(frameY, d011, d016, horizontalBorderOpen, verticalBorderOpen, bank, spritePtrs);
+            RenderSpritesScanline(frameY, d011, d016, horizontalBorderOpen, verticalBorderOpen, bank, spritePointers);
         }
 
         /// <summary>Derives the VIC-II 16 KiB bank base from the active-low CIA2 port bits.</summary>
@@ -1491,12 +1511,8 @@ namespace C64.Display
         /// <param name="cycle">The raster cycle to convert.</param>
         private static int RasterCycleToFrameX(int cycle)
         {
-            if (cycle <= 0)
-                return 0;
-            if (cycle >= CyclesPerRasterLine)
-                return FrameW;
-
-            return cycle * FrameW / CyclesPerRasterLine;
+            // PAL cycle 17 starts the first eight-dot graphics cell.
+            return FramePlayfieldX + (cycle - 16) * 8;
         }
 
         /// <summary>Paints a foreground-line span while replaying captured border-color changes.</summary>
@@ -1755,7 +1771,7 @@ namespace C64.Display
                     {
                         int pix = (bits >> ((3 - pair) * 2)) & 0x03;
                         int c = mcc[pix];
-                        bool fg = pix == 3;
+                        bool fg = pix >= 2;
                         renderBuf[p] = (byte)c;
                         renderBuf[p + 1] = (byte)(c >> 8);
                         renderBuf[p + 2] = (byte)(c >> 16);
@@ -1835,80 +1851,51 @@ namespace C64.Display
             }
         }
 
-        /// <summary>Renders one VIC high-resolution bitmap row using screen-memory foreground and background colors.</summary>
-        /// <param name="y">The Y coordinate in pixels.</param>
-        /// <param name="cachedScreenRow">The cached screen RAM row for this scanline.</param>
-        /// <param name="cachedBitmapRows">The cached bitmap rows for this character row.</param>
-        /// <param name="dy">The row offset within the current character cell.</param>
-        private void RenderLineHiresBitmap(int y, byte[] cachedScreenRow, byte[][] cachedBitmapRows, int dy)
+        private void RenderLineBitmap(int y, int bitmapAddr, byte bg0, byte d016)
         {
-            int lineStart = (y * FrameW + FramePlayfieldX) * 4;
-            int fgBase = 0;
-
-            for (int col = 0; col < 40; col++)
+            // The VIC can switch resolution and fine scroll between bitmap
+            // fetches. A later write must leave the pixels to its left intact.
+            Span<byte> controls = stackalloc byte[40];
+            controls.Fill(d016);
+            lock (rasterWriteEventLock)
             {
-                byte clr = cachedScreenRow[col];
-                int fgC = C64Palette[(clr >> 4) & 0x0F];
-                int bgC = C64Palette[clr & 0x0F];
-                byte bits = cachedBitmapRows[dy][col];
-                int p = lineStart + col * 32;
-
-                for (int dx = 0; dx < 8; dx++)
+                foreach (var evt in rasterWriteEvents[y + FrameFirstRasterLine])
                 {
-                    bool on = (bits & (0x80 >> dx)) != 0;
-                    int c = on ? fgC : bgC;
-                    renderBuf[p] = (byte)c;
-                    renderBuf[p + 1] = (byte)(c >> 8);
-                    renderBuf[p + 2] = (byte)(c >> 16);
-                    renderBuf[p + 3] = 0xFF;
-                    fgLine[fgBase + dx] = on;
-                    p += 4;
+                    if (evt.Address != 0xD016)
+                        continue;
+                    int col = (RasterCycleToFrameX(evt.Cycle) - FramePlayfieldX) / 8;
+                    if (col > 0 && col < 40)
+                        controls[col..].Fill(evt.NewValue);
                 }
-                fgBase += 8;
             }
-        }
 
-        /// <summary>Renders one VIC multicolor bitmap row from bitmap, screen, color RAM, and $D021.</summary>
-        /// <param name="y">The Y coordinate in pixels.</param>
-        /// <param name="bg0">The background color 0 index.</param>
-        /// <param name="colorRow">The cached color RAM row for this scanline.</param>
-        /// <param name="cachedScreenRow">The cached screen RAM row for this scanline.</param>
-        /// <param name="cachedBitmapRows">The cached bitmap rows for this character row.</param>
-        /// <param name="dy">The row offset within the current character cell.</param>
-        private void RenderLineMulticolorBitmap(int y, byte bg0, byte[] colorRow, byte[] cachedScreenRow, byte[][] cachedBitmapRows, int dy)
-        {
-            int bgC = C64Palette[bg0];
-
-            int lineStart = (y * FrameW + FramePlayfieldX) * 4;
-            int fgBase = 0;
-
+            int start = (y * FrameW + FramePlayfieldX) * 4;
+            int end = 0;
             for (int col = 0; col < 40; col++)
             {
-                byte clr = cachedScreenRow[col];
-                int cFg1 = C64Palette[(clr >> 4) & 0x0F];
-                int cFg2 = C64Palette[clr & 0x0F];
-                int cFg3 = C64Palette[colorRow[col] & 0x0F];
-                byte bits = cachedBitmapRows[dy][col];
-                int p = lineStart + col * 32;
+                int x = col * 8 + (controls[col] & 7);
+                if (x > end)
+                    FillFrameLineRange(y, FramePlayfieldX + end, FramePlayfieldX + x - 1, C64Palette[bg0]);
+                end = x + 8;
 
-                for (int pair = 0; pair < 4; pair++)
+                int vc = (videoCounterBase + col) & 0x3FF;
+                byte bits = cpu.memory.ReadVicByte((ulong)(bitmapAddr + vc * 8 + rowCounter));
+                byte colors = cachedScreenRow[col];
+                bool multicolor = (controls[col] & 0x10) != 0;
+                for (int dx = 0; dx < 8 && x < ScreenW; dx++, x++)
                 {
-                    int pix = (bits >> ((3 - pair) * 2)) & 0x03;
-                    int c = pix switch { 0 => bgC, 1 => cFg1, 2 => cFg2, _ => cFg3 };
-                    bool fg = pix == 3;
-                    renderBuf[p] = (byte)c;
-                    renderBuf[p + 1] = (byte)(c >> 8);
-                    renderBuf[p + 2] = (byte)(c >> 16);
+                    int pixel = multicolor ? (bits >> (6 - (dx & 6))) & 3 : (bits >> (7 - dx)) & 1;
+                    int index = multicolor
+                        ? pixel switch { 0 => bg0, 1 => colors >> 4, 2 => colors & 15, _ => cachedColorRow[col] & 15 }
+                        : pixel == 0 ? colors & 15 : colors >> 4;
+                    int color = C64Palette[index];
+                    int p = start + x * 4;
+                    renderBuf[p] = (byte)color;
+                    renderBuf[p + 1] = (byte)(color >> 8);
+                    renderBuf[p + 2] = (byte)(color >> 16);
                     renderBuf[p + 3] = 0xFF;
-                    renderBuf[p + 4] = (byte)c;
-                    renderBuf[p + 5] = (byte)(c >> 8);
-                    renderBuf[p + 6] = (byte)(c >> 16);
-                    renderBuf[p + 7] = 0xFF;
-                    fgLine[fgBase + pair * 2] = fg;
-                    fgLine[fgBase + pair * 2 + 1] = fg;
-                    p += 8;
+                    fgLine[x] = multicolor ? pixel >= 2 : pixel != 0;
                 }
-                fgBase += 8;
             }
         }
 
@@ -1928,16 +1915,12 @@ namespace C64.Display
                 Array.Clear(spriteDisplayActive, 0, spriteDisplayActive.Length);
                 Array.Clear(spriteDisplayFrameX, 0, spriteDisplayFrameX.Length);
                 Array.Clear(spriteDisplayMcBase, 0, spriteDisplayMcBase.Length);
-                Array.Clear(spriteDisplayPointer, 0, spriteDisplayPointer.Length);
-                Array.Clear(spriteDisplayBank, 0, spriteDisplayBank.Length);
                 Array.Clear(spriteDisplayColor, 0, spriteDisplayColor.Length);
                 Array.Clear(spriteDisplayMc1Color, 0, spriteDisplayMc1Color.Length);
                 Array.Clear(spriteDisplayMc2Color, 0, spriteDisplayMc2Color.Length);
                 Array.Clear(spriteDisplayXExpand, 0, spriteDisplayXExpand.Length);
-                Array.Clear(spriteDisplayYExpand, 0, spriteDisplayYExpand.Length);
                 Array.Clear(spriteDisplayMulticolor, 0, spriteDisplayMulticolor.Length);
                 Array.Clear(spriteDisplayPriority, 0, spriteDisplayPriority.Length);
-                Array.Clear(spriteDisplayLivePointer, 0, spriteDisplayLivePointer.Length);
                 Array.Clear(spriteDisplayYExpandPhase, 0, spriteDisplayYExpandPhase.Length);
                 Array.Clear(spriteDisplayCrunchApplied, 0, spriteDisplayCrunchApplied.Length);
                 Array.Clear(spriteDisplayCrunched, 0, spriteDisplayCrunched.Length);
@@ -1956,7 +1939,6 @@ namespace C64.Display
                         if (spriteDisplayCrunchLinesRemaining[s] <= 0)
                         {
                             spriteDisplayActive[s] = false;
-                            spriteDisplayLivePointer[s] = false;
                             spriteDisplayCrunchApplied[s] = false;
                             spriteDisplayCrunched[s] = false;
                             continue;
@@ -1972,9 +1954,7 @@ namespace C64.Display
                     else
                     {
                         int mask = 1 << s;
-                        bool yExpanded = spriteDisplayLivePointer[s]
-                            ? (spriteYExpand & mask) != 0
-                            : spriteDisplayYExpand[s];
+                        bool yExpanded = (spriteYExpand & mask) != 0;
                         if (!yExpanded || spriteDisplayYExpandPhase[s])
                             spriteDisplayMcBase[s] = (spriteDisplayMcBase[s] + 3) & 0x3F;
 
@@ -1987,7 +1967,6 @@ namespace C64.Display
                     if (spriteDisplayMcBase[s] == 63)
                     {
                         spriteDisplayActive[s] = false;
-                        spriteDisplayLivePointer[s] = false;
                         spriteDisplayCrunchApplied[s] = false;
                         spriteDisplayCrunched[s] = false;
                         spriteDisplayCrunchLinesRemaining[s] = 0;
@@ -2008,15 +1987,8 @@ namespace C64.Display
             byte spriteEnable = mem[0xD015];
             byte spriteXHigh = mem[0xD010];
             byte spriteXExpand = mem[0xD01D];
-            byte spriteYExpand = mem[0xD017];
             byte spriteMulticolor = mem[0xD01C];
             byte spritePriority = mem[0xD01B];
-            byte d018 = mem[0xD018];
-            byte dd00 = mem[0xDD00];
-            byte dd02 = mem[0xDD02];
-            int bank = GetVicBankBase(dd00, dd02);
-            int screenAddr = bank + ((d018 >> 4) & 0x0F) * 0x400;
-            int spritePtrBase = screenAddr + 0x03F8;
             int lowRaster = line & 0xFF;
 
             for (int s = 0; s < 8; s++)
@@ -2024,7 +1996,7 @@ namespace C64.Display
                 int mask = 1 << s;
                 if ((spriteEnable & mask) == 0)
                     continue;
-                if (spriteDisplayActive[s] && spriteDisplayLivePointer[s])
+                if (spriteDisplayActive[s])
                     continue;
 
                 int spriteY = mem[0xD001 + s * 2];
@@ -2035,16 +2007,12 @@ namespace C64.Display
                 int sx = mem[0xD000 + s * 2] | (((spriteXHigh & mask) != 0) ? 0x100 : 0);
                 spriteDisplayFrameX[s] = sx + FramePlayfieldX - 24;
                 spriteDisplayMcBase[s] = 0;
-                spriteDisplayPointer[s] = cpu.memory.ReadVicByte((ulong)(spritePtrBase + s));
-                spriteDisplayBank[s] = bank;
                 spriteDisplayColor[s] = (byte)(mem[0xD027 + s] & 0x0F);
                 spriteDisplayMc1Color[s] = (byte)(mem[0xD025] & 0x0F);
                 spriteDisplayMc2Color[s] = (byte)(mem[0xD026] & 0x0F);
                 spriteDisplayXExpand[s] = (spriteXExpand & mask) != 0;
-                spriteDisplayYExpand[s] = (spriteYExpand & mask) != 0;
                 spriteDisplayMulticolor[s] = (spriteMulticolor & mask) != 0;
                 spriteDisplayPriority[s] = (spritePriority & mask) != 0;
-                spriteDisplayLivePointer[s] = false;
                 spriteDisplayYExpandPhase[s] = false;
                 spriteDisplayCrunchApplied[s] = false;
                 spriteDisplayCrunched[s] = false;
@@ -2103,9 +2071,8 @@ namespace C64.Display
                 int mcBase = spriteDisplayMcBase[s] & 0x3F;
                 if (mcBase == 63) continue;
 
-                bool liveSpriteData = spriteDisplayLivePointer[s] || spriteDisplayCrunched[s];
-                int spritePtr = liveSpriteData ? spritePtrs[s] : spriteDisplayPointer[s];
-                int dataAddr = (liveSpriteData ? bank : spriteDisplayBank[s]) + spritePtr * 64;
+                // The pointer is fetched every line, even during Y expansion.
+                int dataAddr = bank + spritePtrs[s] * 64;
                 int mc1 = C64Palette[spriteDisplayMc1Color[s] & 0x0F];
                 int mc2 = C64Palette[spriteDisplayMc2Color[s] & 0x0F];
                 int rowByte0 = spriteDisplayCrunched[s] ? mcBase % 63 : mcBase;
