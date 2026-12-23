@@ -31,6 +31,7 @@ Most-used non-standard key mappings:
 | INST/DEL | `Insert` or `Backspace/Delete` |
 | Power cycle / cold boot | `F12` or `Ctrl+R` |
 | Load software / ROM | `Ctrl+L` |
+| Change disk or tape, or select a PRG without resetting | `Ctrl+Shift+L` |
 | Save BASIC program | `Ctrl+S` |
 | Pause/unpause emulator | `Ctrl+P` |
 | Select audio device | `Ctrl+A` |
@@ -123,6 +124,10 @@ The monitor appears first with a black screen, then the C64 powers on after a sh
 
 Press `Ctrl+L` while the emulator is running to open the OS-native file picker for supported C64 software, disks, tapes, cartridges, and SID files. The emulator pauses while the picker is open; selecting a file unpauses the emulator and uses the existing extension-based loader to reset, load, and run the selected software. Closing or cancelling the picker restores the previous pause state. `.sid`, `.psid`, and `.rsid` files are parsed as SID tunes and started directly with a small in-memory player driver. `.crt` files are inserted as cartridges and reset into, with standard 8K/16K/Ultimax, EasyFlash, and Magic Desk banking supported.
 
+When a game or demo asks for another disk, press **`Ctrl+Shift+L`** and choose the next `.d64`. The C64 and 1541 keep running from where they left off, including any fastloader in drive RAM. Follow any on-screen instructions to continue. If the emulator was already paused, press `Ctrl+P` to resume.
+
+The same shortcut accepts `.tap` and `.t64` tapes. Selecting a loose `.prg` ejects the disk and makes the file available to the next KERNAL `LOAD` by name or `*`. It leaves the running program in memory.
+
 Press `Ctrl+S` to open the ImGui save dialog for the current BASIC program. The emulator pauses while the save dialog is active, then restores the previous pause state after saving or cancelling. Files are saved into `C64/Software` as standard `.prg` files with a two-byte little-endian load address followed by the saved program bytes.
 
 Native C64 `SAVE` commands also write standard `.prg` files into `C64/Software`. For example, `SAVE "HELLO",8` creates `HELLO.prg`. Disk-style prefixes and options such as `SAVE "0:HELLO,P",8` are normalized to a host filename like `HELLO.prg`.
@@ -192,6 +197,7 @@ At startup, the emulator automatically opens playback device `[0]` from SDL's au
 | `Ctrl+P` | Pause/unpause emulator |
 | `Ctrl+Q` | Toggle audio mute |
 | `Ctrl+L` | Open native file picker to load and run software, disks, tapes, cartridges, or SID files |
+| `Ctrl+Shift+L` | Insert a D64, TAP, T64 or PRG without resetting or starting a new program |
 | `Ctrl+S` | Open save dialog for current BASIC program; saves a `.prg` into `Software` |
 | `Ctrl+V` or `Shift+Insert` | Paste host clipboard text into the C64 keyboard buffer as PETSCII (see Clipboard Paste below) |
 | `Shift+S` | Full SDL window screenshot (saved as `c64_screenshot_*.png`) |
@@ -212,7 +218,7 @@ Joystick and sound changes are briefly shown over the C64 display.
 - buffer pointer positioning using `B-P:`
 - logical file channels through KERNAL `OPEN`, `CLOSE`, `CHKIN`, `CHKOUT`, `CHRIN`, `CHROUT`, and `CLRCHN`
 
-This is not a cycle-exact 1541 emulator. Disk operations currently return data through a fast virtual path instead of modelling the 1541 CPU, DOS ROM, mechanical latency, IEC serial timing, or busy delays. Games such as Zork may therefore skip real-world waiting periods while still loading and accessing their disk data successfully.
+Standard loads use a fast virtual drive. With a supported 1541 ROM present, the emulator also runs drive code for custom loaders. Timing is approximate, so some fastloaders may still fail.
 
 ## Keyboard Mapping (C64 vs UK 101)
 
